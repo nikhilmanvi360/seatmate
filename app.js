@@ -24,6 +24,7 @@ let pendingRequestTarget = null;
 let notifications = [];
 let unreadNotifs = 0;
 let lastStatusSnapshot = new Map();
+let coachFilter = 'all';
 
 function esc(v) {
   return String(v ?? '')
@@ -651,50 +652,97 @@ function renderRequests() {
 function renderCoachMap() {
   if (!seatMap) return;
   document.getElementById('coach-title').textContent = `Coach Seat Map — ${seatMap.service.name}`;
+  const frontLbl = document.getElementById('coach-front-label');
+  if (frontLbl) {
+    frontLbl.textContent = myJourney.transportType === 'Bus' ? 'FRONT · DRIVER' : 'FRONT · ENGINE / VESTIBULE';
+  }
+
   const bySeat = new Map(seatMap.seats.map((s) => [s.seatNumber.toUpperCase(), s]));
   const layout = seatMap.service.seatLayout;
+
+  let openCount = 0;
+  let matchCount = 0;
+  let lockedCount = 0;
+  let closedCount = 0;
+  let emptyCount = 0;
 
   const tileHtml = (seat) => {
     if (!seat) return `<div></div>`;
     const occ = bySeat.get(seat.number.toUpperCase());
+    const seatType = occ ? occ.seatType : seat.type;
     let cls = '';
-    let label = 'Unlisted';
+    let tagText = 'Free';
     let clickAttrs = '';
-    if (occ) {
-      if (occ.isLocked) { cls = 'is-locked'; label = 'Locked'; }
-      else if (occ.isMine) { cls = 'is-you'; label = 'You'; }
-      else if (occ.willingToExchange) {
+    let isMatch = false;
+
+    if (!occ) {
+      emptyCount++;
+    } else if (occ.isLocked) {
+      cls = 'is-locked';
+      tagText = '🔒 Locked';
+      lockedCount++;
+    } else if (occ.isMine) {
+      cls = 'is-you';
+      tagText = 'Your Seat';
+    } else if (occ.willingToExchange) {
+      openCount++;
+      isMatch = seatType === myJourney.preferredSeatType;
+      if (isMatch) {
+        cls = 'is-match';
+        tagText = '★ Match';
+        matchCount++;
+      } else {
         cls = 'is-open';
-        label = 'Open';
-        if (!myJourney.isLocked) {
-          cls += ' is-clickable';
-          clickAttrs = `role="button" tabindex="0" data-action="open-request" data-target="${esc(occ.journeyId)}" data-name="${esc(occ.displayName)}" data-seat="${esc(occ.seatNumber)}" data-type="${esc(occ.seatType)}"`;
-        }
-      } else { cls = 'is-closed'; label = 'Closed'; }
+        tagText = 'Swap';
+      }
+      if (!myJourney.isLocked) {
+        cls += ' is-clickable';
+        clickAttrs = `role="button" tabindex="0" title="Click to request swap for Seat ${esc(occ.seatNumber)}" data-action="open-request" data-target="${esc(occ.journeyId)}" data-name="${esc(occ.displayName)}" data-seat="${esc(occ.seatNumber)}" data-type="${esc(occ.seatType)}"`;
+      }
+    } else {
+      cls = 'is-closed';
+      tagText = 'Closed';
+      closedCount++;
     }
+
+    const dimmed =
+      (coachFilter === 'open' && !cls.includes('is-open') && !cls.includes('is-match') && !cls.includes('is-you')) ||
+      (coachFilter === 'match' && !isMatch && !cls.includes('is-you'));
+
     return `
-      <div class="seat-tile ${cls}" ${clickAttrs}>
-        <div class="seat-tile-head"><span>${esc(seat.number)}</span><span class="seat-sub">${esc(label)}</span></div>
-        <div class="seat-sub">${esc(occ ? occ.seatType : seat.type)}</div>
-        <div class="seat-occ">${occ ? esc(occ.isMine ? 'Your Seat' : occ.displayName) : '—'}</div>
+      <div class="seat-tile ${cls}${dimmed ? ' is-dimmed' : ''}" ${clickAttrs}>
+        <div class="seat-tile-head"><span>${esc(seat.number)}</span><span class="seat-sub">${esc(seatType.replace(' Berth', ''))}</span></div>
+        <div class="seat-occ">${occ ? esc(occ.isMine ? 'You' : occ.displayName) : 'Unlisted'}</div>
+        <span class="seat-tag-mini">${esc(tagText)}</span>
       </div>
     `;
   };
 
-  // Render realistic 2x2 rows separated by center AISLE walkway (upgrade #5)
   const rows = [];
   for (let i = 0; i < layout.length; i += 4) {
+    const rowNum = Math.floor(i / 4) + 1;
     rows.push(`
       <div class="coach-row">
         ${tileHtml(layout[i])}
         ${tileHtml(layout[i + 1])}
-        <div class="aisle-gap">AISLE</div>
+        <div class="aisle-gap"><span class="aisle-row-num">R${rowNum}</span></div>
         ${tileHtml(layout[i + 2])}
         ${tileHtml(layout[i + 3])}
       </div>
     `);
   }
   document.getElementById('coach-grid').innerHTML = rows.join('');
+
+  const summaryBar = document.getElementById('coach-summary-bar');
+  if (summaryBar) {
+    summaryBar.innerHTML = `
+      <span class="coach-stat" style="color:var(--success);">${openCount} Open</span>
+      <span class="coach-stat" style="color:#15803d;">★ ${matchCount} Match Your Pref</span>
+      <span class="coach-stat" style="color:var(--warning);">${lockedCount} Locked</span>
+      <span class="coach-stat">${closedCount} Closed</span>
+      <span class="coach-stat" style="color:var(--text-muted);">${emptyCount} Unlisted</span>
+    `;
+  }
 }
 
 function enableClosedByFallback() {
@@ -736,6 +784,13 @@ async function init() {
 
   document.querySelectorAll('.auth-tab').forEach((b) => b.addEventListener('click', () => switchAuthTab(b.dataset.authTab)));
   document.querySelectorAll('.tab').forEach((b) => b.addEventListener('click', () => switchAppTab(b.dataset.tab)));
+  document.querySelectorAll('[data-coach-filter]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      coachFilter = btn.dataset.coachFilter;
+      document.querySelectorAll('[data-coach-filter]').forEach((b) => b.classList.toggle('is-active', b === btn));
+      if (seatMap) renderCoachMap();
+    });
+  });
   document.getElementById('mutual-only-toggle').addEventListener('change', () => { if (myJourney) renderMatches(); });
 
   document.getElementById('register-form').addEventListener('submit', async (e) => {

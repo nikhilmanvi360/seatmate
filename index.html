@@ -290,18 +290,35 @@
           <div class="card-head">
             <div>
               <h2 id="coach-title">Coach Seat Map</h2>
-              <p class="muted">Realistic aisle-separated layout. Click any <strong>Open</strong> seat to send a swap request.</p>
+              <p class="muted">Interactive coach layout. Click any <strong>Open</strong> seat to request an instant swap.</p>
             </div>
-            <div class="legend">
-              <span><i class="swatch sw-you"></i> Your Seat</span>
-              <span><i class="swatch sw-open"></i> Open (Click)</span>
-              <span><i class="swatch sw-locked"></i> Locked</span>
-              <span><i class="swatch sw-closed"></i> Unavailable</span>
-              <span><i class="swatch sw-empty"></i> Unlisted</span>
+            <div class="coach-filters" role="group" aria-label="Filter coach seats">
+              <button type="button" class="chip-btn is-active" data-coach-filter="all">All</button>
+              <button type="button" class="chip-btn" data-coach-filter="open">Open Only</button>
+              <button type="button" class="chip-btn" data-coach-filter="match">Matches Preference</button>
             </div>
           </div>
-          <div class="coach-front-bar">FRONT / DRIVER / ENGINE</div>
-          <div id="coach-grid" class="coach-rows"></div>
+
+          <div id="coach-summary-bar" class="coach-summary-bar"></div>
+
+          <div class="legend" style="margin-bottom: 0.9rem;">
+            <span><i class="swatch sw-you"></i> Your Seat</span>
+            <span><i class="swatch sw-match"></i> Preferred Match</span>
+            <span><i class="swatch sw-open"></i> Open (Click)</span>
+            <span><i class="swatch sw-locked"></i> Locked</span>
+            <span><i class="swatch sw-closed"></i> Closed</span>
+            <span><i class="swatch sw-empty"></i> Unlisted</span>
+          </div>
+
+          <div class="coach-shell">
+            <div class="coach-front-cap">
+              <span class="coach-door-tag">ENTRY</span>
+              <span id="coach-front-label">FRONT · ENGINE</span>
+              <span class="coach-driver-icon" aria-hidden="true">◉</span>
+            </div>
+            <div id="coach-grid" class="coach-rows"></div>
+            <div class="coach-rear-cap">REAR · EMERGENCY EXIT</div>
+          </div>
         </article>
       </section>
     </main>
