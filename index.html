@@ -157,6 +157,19 @@
           <span class="live-indicator" id="live-indicator" title="Real-time server sync">
             <i class="live-dot"></i> Live
           </span>
+          <button type="button" class="btn btn-ghost btn-sm" id="add-journey-btn">+ Add Journey</button>
+          <div class="notif-wrap">
+            <button type="button" class="btn btn-ghost btn-sm notif-btn" id="notif-toggle-btn" aria-label="Notifications" title="Notifications">
+              🔔 <span class="notif-count" id="notif-count" hidden>0</span>
+            </button>
+            <div id="notif-popover" class="notif-popover" hidden>
+              <div class="notif-head">
+                <strong>Notifications</strong>
+                <button type="button" class="link-btn" id="enable-browser-notif-btn">Enable Alerts</button>
+              </div>
+              <ul id="notif-list" class="notif-list"></ul>
+            </div>
+          </div>
           <div class="user-chip">
             <strong id="topbar-user-name"></strong>
             <span id="topbar-user-id"></span>
@@ -175,7 +188,11 @@
             <h1 id="ticket-title">—</h1>
             <p class="muted" id="ticket-meta">—</p>
           </div>
-          <span class="status-badge" id="ticket-status-badge">Available</span>
+          <div style="display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap;">
+            <select id="journey-switcher" class="compact-select" aria-label="Switch active journey" hidden></select>
+            <span class="status-badge" id="ticket-source-badge">App-managed</span>
+            <span class="status-badge" id="ticket-status-badge">Available</span>
+          </div>
         </div>
 
         <div class="kpi-row">
@@ -267,17 +284,18 @@
           <div class="card-head">
             <div>
               <h2 id="coach-title">Coach Seat Map</h2>
-              <p class="muted">Live seat status synchronized across all passengers.</p>
+              <p class="muted">Realistic aisle-separated layout. Click any <strong>Open</strong> seat to send a swap request.</p>
             </div>
             <div class="legend">
               <span><i class="swatch sw-you"></i> Your Seat</span>
-              <span><i class="swatch sw-open"></i> Open</span>
+              <span><i class="swatch sw-open"></i> Open (Click)</span>
               <span><i class="swatch sw-locked"></i> Locked</span>
               <span><i class="swatch sw-closed"></i> Unavailable</span>
               <span><i class="swatch sw-empty"></i> Unlisted</span>
             </div>
           </div>
-          <div id="coach-grid" class="coach-grid"></div>
+          <div class="coach-front-bar">FRONT / DRIVER / ENGINE</div>
+          <div id="coach-grid" class="coach-rows"></div>
         </article>
       </section>
     </main>
@@ -319,6 +337,49 @@
       <div class="modal-actions">
         <button type="button" class="btn btn-ghost" id="cancel-request-btn">Cancel</button>
         <button type="submit" class="btn btn-primary">Send Request</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Add Additional Journey Modal (upgrade #3) -->
+  <dialog id="add-journey-dialog" class="modal" closedby="any" aria-labelledby="add-journey-title">
+    <div class="modal-head">
+      <h1 id="add-journey-title">Add Another Journey</h1>
+      <button type="button" class="icon-btn" id="close-add-journey-btn" aria-label="Close">&times;</button>
+    </div>
+    <form id="add-journey-form" class="form-grid">
+      <div class="field form-full">
+        <label for="aj-service">Bus / Train Service *</label>
+        <select id="aj-service" required></select>
+      </div>
+      <div class="field">
+        <label for="aj-date">Travel Date *</label>
+        <input id="aj-date" type="date" required value="2026-12-26" />
+      </div>
+      <div class="field">
+        <label for="aj-seat-num">Seat Number *</label>
+        <input id="aj-seat-num" type="text" required placeholder="e.g. 14, 3A" />
+      </div>
+      <div class="field">
+        <label for="aj-boarding">Boarding Stop *</label>
+        <select id="aj-boarding" required></select>
+      </div>
+      <div class="field">
+        <label for="aj-dest">Destination Stop *</label>
+        <select id="aj-dest" required></select>
+      </div>
+      <div class="field">
+        <label for="aj-seat-type">Current Seat Type *</label>
+        <select id="aj-seat-type" required></select>
+      </div>
+      <div class="field">
+        <label for="aj-pref-type">Preferred Seat Type *</label>
+        <select id="aj-pref-type" required></select>
+      </div>
+      <div id="add-journey-error" class="alert-error form-full" role="alert" hidden></div>
+      <div class="modal-actions form-full">
+        <button type="button" class="btn btn-ghost" id="cancel-add-journey-btn">Cancel</button>
+        <button type="submit" class="btn btn-primary">Add Journey</button>
       </div>
     </form>
   </dialog>

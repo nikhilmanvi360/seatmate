@@ -8,6 +8,8 @@ const TOKEN_KEY = 'seatmate_auth_token';
 let servicesData = { services: [], seatTypes: [] };
 let token = localStorage.getItem(TOKEN_KEY) || '';
 let meUser = null;
+let myJourneys = [];
+let selectedJourneyId = '';
 let myJourney = null;
 let matches = [];
 let incoming = [];
@@ -15,8 +17,12 @@ let outgoing = [];
 let seatMap = null;
 let eventSource = null;
 let pollTimer = null;
+let countdownTimer = null;
 let pendingConfirmId = null;
 let pendingRequestTarget = null;
+let notifications = [];
+let unreadNotifs = 0;
+let lastStatusSnapshot = new Map();
 
 function esc(v) {
   return String(v ?? '')
@@ -82,6 +88,67 @@ function connectRealtime() {
   }, 5000);
 }
 
+function pushNotification(text) {
+  notifications.unshift({ text, time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) });
+  if (notifications.length > 25) notifications.length = 25;
+  unreadNotifs++;
+  renderNotifications();
+  if (typeof Notification !== 'undefined' && Notification.permission === 'granted' && document.visibilityState !== 'visible') {
+    try { new Notification('Seatmate', { body: text }); } catch {}
+  }
+}
+
+function renderNotifications() {
+  const countEl = document.getElementById('notif-count');
+  const listEl = document.getElementById('notif-list');
+  if (!countEl || !listEl) return;
+  countEl.hidden = unreadNotifs === 0;
+  countEl.textContent = String(unreadNotifs);
+  if (!notifications.length) {
+    listEl.innerHTML = `<li class="muted" style="text-align:center;padding:0.5rem;">No new notifications yet.</li>`;
+    return;
+  }
+  listEl.innerHTML = notifications
+    .map((n) => `<li class="notif-item"><div>${esc(n.text)}</div><div class="muted" style="font-size:0.7rem;">${esc(n.time)}</div></li>`)
+    .join('');
+}
+
+function detectStatusChanges(inList, outList) {
+  const current = new Map();
+  for (const r of [...inList, ...outList]) {
+    current.set(r.id, r.status);
+    const prev = lastStatusSnapshot.get(r.id);
+    if (lastStatusSnapshot.size > 0 && prev !== r.status) {
+      if (!prev && inList.some((x) => x.id === r.id)) {
+        pushNotification(`New swap request for Seat ${r.recipientSeatSnapshot} from ${r.requesterName}.`);
+      } else if (prev && prev !== r.status) {
+        pushNotification(`Request ${r.id.slice(0, 8)} changed: ${prev} → ${r.status}.`);
+      }
+    }
+  }
+  lastStatusSnapshot = current;
+}
+
+function startCountdown(expiresAtIso) {
+  if (countdownTimer) { clearInterval(countdownTimer); countdownTimer = null; }
+  const pill = document.getElementById('lock-countdown-pill');
+  if (!pill || !expiresAtIso) return;
+  const targetMs = new Date(expiresAtIso).getTime();
+  const tick = () => {
+    const diff = Math.max(0, Math.floor((targetMs - Date.now()) / 1000));
+    const mm = String(Math.floor(diff / 60)).padStart(2, '0');
+    const ss = String(diff % 60).padStart(2, '0');
+    pill.textContent = `⏱ ${mm}:${ss} left`;
+    if (diff === 0) {
+      clearInterval(countdownTimer);
+      countdownTimer = null;
+      refreshAll(true);
+    }
+  };
+  tick();
+  countdownTimer = setInterval(tick, 1000);
+}
+
 function populateServiceDropdowns() {
   const jSel = document.getElementById('r-journey');
   jSel.innerHTML = servicesData.services
@@ -108,6 +175,24 @@ function populateServiceDropdowns() {
   };
   fillTypes('r-seat-type', 'Window');
   fillTypes('r-pref-type', 'Aisle');
+
+  // Also populate Add Another Journey modal dropdowns
+  const ajSel = document.getElementById('aj-service');
+  if (ajSel) {
+    ajSel.innerHTML = servicesData.services
+      .map((s) => `<option value="${esc(s.id)}">${esc(s.transportType)} · ${esc(s.name)}</option>`)
+      .join('');
+    const fillAjStops = (id) => {
+      const svc = servicesData.services.find((s) => s.id === id);
+      if (!svc) return;
+      document.getElementById('aj-boarding').innerHTML = svc.orderedStops.map((s, i) => `<option value="${esc(s)}"${i === 0 ? ' selected' : ''}>${esc(s)}</option>`).join('');
+      document.getElementById('aj-dest').innerHTML = svc.orderedStops.map((s, i) => `<option value="${esc(s)}"${i === svc.orderedStops.length - 1 ? ' selected' : ''}>${esc(s)}</option>`).join('');
+    };
+    fillAjStops(ajSel.value);
+    ajSel.onchange = () => fillAjStops(ajSel.value);
+    fillTypes('aj-seat-type', 'Aisle');
+    fillTypes('aj-pref-type', 'Window');
+  }
 }
 
 function switchAuthTab(tab) {
@@ -153,8 +238,11 @@ async function refreshAll(skipMe = false) {
   }
 
   const jRes = await api('/api/v1/me/journeys');
-  const journeys = jRes.data.journeys || [];
-  myJourney = journeys[0] || null;
+  myJourneys = jRes.data.journeys || [];
+  if (!myJourneys.some((j) => j.id === selectedJourneyId)) {
+    selectedJourneyId = myJourneys[0]?.id || '';
+  }
+  myJourney = myJourneys.find((j) => j.id === selectedJourneyId) || null;
 
   if (myJourney) {
     const [mRes, inRes, outRes, mapRes] = await Promise.all([
@@ -167,6 +255,7 @@ async function refreshAll(skipMe = false) {
     incoming = inRes.data.requests || [];
     outgoing = outRes.data.requests || [];
     seatMap = mapRes.data.ok ? mapRes.data : null;
+    detectStatusChanges(incoming, outgoing);
   } else {
     matches = [];
     incoming = [];
@@ -195,6 +284,21 @@ function renderApp() {
     `${myJourney.fromStopName} → ${myJourney.toStopName} · ${myJourney.travelDate} · App-managed record (v${myJourney.assignmentVersion})`;
   document.getElementById('ticket-seat').textContent = `Seat ${myJourney.seatNumber}`;
   document.getElementById('ticket-seat-type').textContent = myJourney.seatType;
+
+  const switcher = document.getElementById('journey-switcher');
+  if (switcher) {
+    switcher.hidden = myJourneys.length <= 1;
+    switcher.innerHTML = myJourneys
+      .map((j) => `<option value="${esc(j.id)}"${j.id === myJourney.id ? ' selected' : ''}>${esc(j.serviceId)} · ${esc(j.travelDate)} · Seat ${esc(j.seatNumber)}</option>`)
+      .join('');
+  }
+
+  const srcBadge = document.getElementById('ticket-source-badge');
+  if (srcBadge) {
+    const isOp = myJourney.source === 'operator_backed';
+    srcBadge.className = `status-badge ${isOp ? 'badge-open' : 'badge-closed'}`;
+    srcBadge.textContent = isOp ? 'Operator Verified' : 'App-Managed';
+  }
 
   const badge = document.getElementById('ticket-status-badge');
   if (myJourney.isLocked) {
@@ -245,16 +349,22 @@ function renderApp() {
 function renderConfirmationBanner() {
   const wrap = document.getElementById('confirmation-banner');
   const active = [...incoming, ...outgoing].find((r) => r.status === 'accepted');
-  if (!active) { wrap.innerHTML = ''; return; }
+  if (!active) {
+    wrap.innerHTML = '';
+    if (countdownTimer) { clearInterval(countdownTimer); countdownTimer = null; }
+    return;
+  }
   const otherName = active.requesterJourneyId === myJourney.id ? active.recipientName : active.requesterName;
   wrap.innerHTML = `
     <div class="confirm-banner" role="region" aria-label="Pending swap confirmation">
       <div>
-        <span class="eyebrow" style="color: var(--warning);">Seats Locked · Confirmation Required</span>
-        <h3 style="margin-top: 0.15rem;">Seat ${esc(active.recipientSeatSnapshot)} ⇄ Seat ${esc(active.requesterSeatSnapshot)}</h3>
+        <div style="display:flex;align-items:center;gap:0.5rem;flex-wrap:wrap;">
+          <span class="eyebrow" style="color: var(--warning);">Seats Locked · Confirmation Required</span>
+          <span class="countdown-pill" id="lock-countdown-pill">⏱ --:--</span>
+        </div>
+        <h3 style="margin-top: 0.2rem;">Seat ${esc(active.recipientSeatSnapshot)} ⇄ Seat ${esc(active.requesterSeatSnapshot)}</h3>
         <p class="muted" style="color: #78350f; margin-top: 0.15rem;">
-          Accepted with <strong>${esc(otherName)}</strong>. Hold expires ${esc(fmtTime(active.expiresAt))}.
-          Cancel to release the lock and reopen eligible competing requests.
+          Accepted with <strong>${esc(otherName)}</strong>. Cancel to release the lock and reopen eligible competing requests.
         </p>
       </div>
       <div class="item-actions">
@@ -263,6 +373,7 @@ function renderConfirmationBanner() {
       </div>
     </div>
   `;
+  startCountdown(active.expiresAt);
 }
 
 function renderMatches() {
@@ -424,26 +535,49 @@ function renderCoachMap() {
   if (!seatMap) return;
   document.getElementById('coach-title').textContent = `Coach Seat Map — ${seatMap.service.name}`;
   const bySeat = new Map(seatMap.seats.map((s) => [s.seatNumber.toUpperCase(), s]));
-  document.getElementById('coach-grid').innerHTML = seatMap.service.seatLayout
-    .map((seat) => {
-      const occ = bySeat.get(seat.number.toUpperCase());
-      let cls = '';
-      let label = 'Unlisted';
-      if (occ) {
-        if (occ.isLocked) { cls = 'is-locked'; label = 'Locked'; }
-        else if (occ.isMine) { cls = 'is-you'; label = 'You'; }
-        else if (occ.willingToExchange) { cls = 'is-open'; label = 'Open'; }
-        else { cls = 'is-closed'; label = 'Closed'; }
-      }
-      return `
-        <div class="seat-tile ${cls}">
-          <div class="seat-tile-head"><span>${esc(seat.number)}</span><span class="seat-sub">${esc(label)}</span></div>
-          <div class="seat-sub">${esc(occ ? occ.seatType : seat.type)}</div>
-          <div class="seat-occ">${occ ? esc(occ.isMine ? 'Your Seat' : occ.displayName) : '—'}</div>
-        </div>
-      `;
-    })
-    .join('');
+  const layout = seatMap.service.seatLayout;
+
+  const tileHtml = (seat) => {
+    if (!seat) return `<div></div>`;
+    const occ = bySeat.get(seat.number.toUpperCase());
+    let cls = '';
+    let label = 'Unlisted';
+    let clickAttrs = '';
+    if (occ) {
+      if (occ.isLocked) { cls = 'is-locked'; label = 'Locked'; }
+      else if (occ.isMine) { cls = 'is-you'; label = 'You'; }
+      else if (occ.willingToExchange) {
+        cls = 'is-open';
+        label = 'Open';
+        if (!myJourney.isLocked) {
+          cls += ' is-clickable';
+          clickAttrs = `role="button" tabindex="0" data-action="open-request" data-target="${esc(occ.journeyId)}" data-name="${esc(occ.displayName)}" data-seat="${esc(occ.seatNumber)}" data-type="${esc(occ.seatType)}"`;
+        }
+      } else { cls = 'is-closed'; label = 'Closed'; }
+    }
+    return `
+      <div class="seat-tile ${cls}" ${clickAttrs}>
+        <div class="seat-tile-head"><span>${esc(seat.number)}</span><span class="seat-sub">${esc(label)}</span></div>
+        <div class="seat-sub">${esc(occ ? occ.seatType : seat.type)}</div>
+        <div class="seat-occ">${occ ? esc(occ.isMine ? 'Your Seat' : occ.displayName) : '—'}</div>
+      </div>
+    `;
+  };
+
+  // Render realistic 2x2 rows separated by center AISLE walkway (upgrade #5)
+  const rows = [];
+  for (let i = 0; i < layout.length; i += 4) {
+    rows.push(`
+      <div class="coach-row">
+        ${tileHtml(layout[i])}
+        ${tileHtml(layout[i + 1])}
+        <div class="aisle-gap">AISLE</div>
+        ${tileHtml(layout[i + 2])}
+        ${tileHtml(layout[i + 3])}
+      </div>
+    `);
+  }
+  document.getElementById('coach-grid').innerHTML = rows.join('');
 }
 
 async function init() {
@@ -540,9 +674,72 @@ async function init() {
   document.getElementById('signout-btn').addEventListener('click', async () => {
     await api('/api/v1/auth/logout', { method: 'POST' });
     token = '';
+    meUser = null;
+    myJourneys = [];
+    selectedJourneyId = '';
     localStorage.removeItem(TOKEN_KEY);
     showAuth();
   });
+
+  // Journey Switcher (upgrade #3)
+  document.getElementById('journey-switcher').addEventListener('change', async (e) => {
+    selectedJourneyId = e.target.value;
+    await refreshAll(true);
+  });
+
+  // Add Another Journey modal (upgrade #3)
+  const addJDialog = document.getElementById('add-journey-dialog');
+  document.getElementById('add-journey-btn').addEventListener('click', () => {
+    document.getElementById('add-journey-error').hidden = true;
+    addJDialog.showModal();
+  });
+  document.getElementById('close-add-journey-btn').addEventListener('click', () => addJDialog.close());
+  document.getElementById('cancel-add-journey-btn').addEventListener('click', () => addJDialog.close());
+  document.getElementById('add-journey-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const errEl = document.getElementById('add-journey-error');
+    errEl.hidden = true;
+    const res = await api('/api/v1/journeys', {
+      method: 'POST',
+      body: JSON.stringify({
+        serviceId: document.getElementById('aj-service').value,
+        travelDate: document.getElementById('aj-date').value,
+        fromStop: document.getElementById('aj-boarding').value,
+        toStop: document.getElementById('aj-dest').value,
+        seatNumber: document.getElementById('aj-seat-num').value,
+        seatType: document.getElementById('aj-seat-type').value,
+        preferredSeatType: document.getElementById('aj-pref-type').value,
+        willingToExchange: true,
+      }),
+    });
+    if (!res.data.ok) {
+      errEl.textContent = res.data.error || 'Could not add journey.';
+      errEl.hidden = false;
+      return;
+    }
+    selectedJourneyId = res.data.journey?.id || '';
+    addJDialog.close();
+    e.target.reset();
+    document.getElementById('aj-date').value = '2026-12-26';
+    showToast('New journey added!', 'success');
+    await refreshAll(true);
+  });
+
+  // Notifications popover & browser alerts (upgrade #8)
+  const notifPop = document.getElementById('notif-popover');
+  document.getElementById('notif-toggle-btn').addEventListener('click', () => {
+    notifPop.hidden = !notifPop.hidden;
+    if (!notifPop.hidden) {
+      unreadNotifs = 0;
+      renderNotifications();
+    }
+  });
+  document.getElementById('enable-browser-notif-btn').addEventListener('click', async () => {
+    if (typeof Notification === 'undefined') return showToast('Browser notifications not supported.', 'warning');
+    const perm = await Notification.requestPermission();
+    showToast(perm === 'granted' ? 'Browser alerts enabled!' : 'Browser alerts blocked.', perm === 'granted' ? 'success' : 'info');
+  });
+  renderNotifications();
 
   document.getElementById('pref-select').addEventListener('change', async (e) => {
     if (!myJourney) return;
@@ -570,7 +767,7 @@ async function init() {
   const confirmDialog = document.getElementById('confirm-dialog');
 
   document.getElementById('app-view').addEventListener('click', async (e) => {
-    const btn = e.target.closest('button[data-action]');
+    const btn = e.target.closest('[data-action]');
     if (!btn) return;
     const action = btn.dataset.action;
 
