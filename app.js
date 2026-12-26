@@ -139,16 +139,18 @@ function showApp() {
   document.getElementById('app-view').hidden = false;
 }
 
-async function refreshAll() {
+async function refreshAll(skipMe = false) {
   if (!token) return showAuth();
 
-  const meRes = await api('/api/v1/me');
-  if (meRes.status === 401 || !meRes.data.ok) {
-    token = '';
-    localStorage.removeItem(TOKEN_KEY);
-    return showAuth();
+  if (!skipMe || !meUser) {
+    const meRes = await api('/api/v1/me');
+    if (meRes.status === 401 || !meRes.data.ok) {
+      token = '';
+      localStorage.removeItem(TOKEN_KEY);
+      return showAuth();
+    }
+    meUser = meRes.data.user;
   }
-  meUser = meRes.data.user;
 
   const jRes = await api('/api/v1/me/journeys');
   const journeys = jRes.data.journeys || [];
@@ -506,23 +508,33 @@ async function init() {
   document.getElementById('login-form').addEventListener('submit', async (e) => {
     e.preventDefault();
     const errEl = document.getElementById('login-error');
+    const submitBtn = e.target.querySelector('button[type="submit"]');
     errEl.hidden = true;
-    const res = await api('/api/v1/auth/login', {
-      method: 'POST',
-      body: JSON.stringify({
-        email: document.getElementById('l-email').value.trim(),
-        password: document.getElementById('l-password').value,
-      }),
-    });
-    if (!res.data.ok) {
-      errEl.textContent = res.data.error || 'Sign in failed.';
-      errEl.hidden = false;
-      return;
+    const origText = submitBtn.textContent;
+    submitBtn.disabled = true;
+    submitBtn.textContent = 'Signing in...';
+    try {
+      const res = await api('/api/v1/auth/login', {
+        method: 'POST',
+        body: JSON.stringify({
+          email: document.getElementById('l-email').value.trim(),
+          password: document.getElementById('l-password').value,
+        }),
+      });
+      if (!res.data.ok) {
+        errEl.textContent = res.data.error || 'Sign in failed.';
+        errEl.hidden = false;
+        return;
+      }
+      token = res.data.token;
+      meUser = res.data.user;
+      localStorage.setItem(TOKEN_KEY, token);
+      e.target.reset();
+      await refreshAll(true);
+    } finally {
+      submitBtn.disabled = false;
+      submitBtn.textContent = origText;
     }
-    token = res.data.token;
-    localStorage.setItem(TOKEN_KEY, token);
-    e.target.reset();
-    await refreshAll();
   });
 
   document.getElementById('signout-btn').addEventListener('click', async () => {
@@ -580,7 +592,8 @@ async function init() {
     if (action === 'accept') {
       const res = await api(`/api/v1/exchange-requests/${encodeURIComponent(rid)}/accept`, { method: 'POST', body: '{}' }, true);
       if (res.data.ok) {
-        const extra = res.data.unavailableIds?.length ? ` ${res.data.unavailableIds.length} competing request(s) marked unavailable.` : '';
+        const unavailCount = res.data.result?.unavailableCount ?? res.data.unavailableIds?.length ?? 0;
+        const extra = unavailCount ? ` ${unavailCount} competing request(s) marked unavailable.` : '';
         showToast(`Request accepted & seats locked.${extra}`, 'warning');
       } else showToast(res.data.error, 'error');
       await refreshAll();
@@ -597,7 +610,8 @@ async function init() {
     } else if (action === 'cancel') {
       const res = await api(`/api/v1/exchange-requests/${encodeURIComponent(rid)}/cancel`, { method: 'POST', body: '{}' }, true);
       if (res.data.ok) {
-        const reopened = res.data.reopenedIds?.length ? ` ${res.data.reopenedIds.length} competing request(s) reopened.` : '';
+        const reopenedCount = res.data.result?.reopenedCount ?? res.data.reopenedIds?.length ?? 0;
+        const reopened = reopenedCount ? ` ${reopenedCount} competing request(s) reopened.` : '';
         showToast(`Hold cancelled & locks released.${reopened}`, 'info');
       } else showToast(res.data.error, 'error');
       await refreshAll();
