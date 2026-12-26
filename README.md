@@ -1,5 +1,10 @@
 # Seatmate — Smart Public Transport Seat Exchange System
 
+**Live Deployment:**
+- **Passenger Portal:** https://seatmate-rd8n.onrender.com
+- **Admin Operations Console:** https://seatmate-rd8n.onrender.com/admin
+- **Health Check:** https://seatmate-rd8n.onrender.com/api/v1/health
+
 A full-stack, real-world, multi-device seat exchange extension for bus and rail booking platforms. Built to satisfy the **Seatmate Backend PRD v1.0** with **Supabase (PostgreSQL)** as the authoritative backend (plus a local SQLite fallback), atomic row-level seat locking, real-time cross-device updates via Server-Sent Events (SSE), a mobile-responsive **Passenger Portal** (`/`), and a role-protected **Admin Operations Console** (`/admin`).
 
 > **External Dependency Notice:** Until a real carrier/operator API is integrated, journeys and seat assignments are **app-managed records**. An exchange completed in Seatmate does not automatically modify a real railway/bus ticket.
@@ -73,7 +78,8 @@ A full-stack, real-world, multi-device seat exchange extension for bus and rail 
 | `admin.js` | Admin console client controller: staff bearer auth in `sessionStorage`, live SSE updates, CSV export download, Force Unlock, journey removal, and clear-all action. |
 | `.env.example` | Safe template showing required environment variables. (`.env` is gitignored.) |
 | `.gitignore` | Prevents `.env`, `data/`, and Python cache files from ever being committed. |
-| `engine.js` & `tests.js` | Pure JavaScript reference engine and Node unit test suite from the initial prototype (`node tests.js`). |
+| `test_e2e.py` | Full-stack automated E2E test suite verifying concurrency, duplicate seat prevention, idempotency, ownership checks, atomic swaps, and cleanup. |
+| `render.yaml`, `Procfile`, `requirements.txt` | Render deployment configuration (zero external Python dependencies). |
 
 ---
 
