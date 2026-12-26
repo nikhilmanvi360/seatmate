@@ -274,14 +274,25 @@ function renderApp() {
   if (!myJourney) {
     document.getElementById('topbar-journey-label').textContent = 'No journey registered';
     document.getElementById('ticket-title').textContent = 'No Active Journey';
-    document.getElementById('ticket-meta').textContent = 'Sign out and register a journey seat to begin.';
+    document.getElementById('ticket-meta').textContent = 'Click "+ Add Journey" above to register a seat.';
+    document.getElementById('ticket-seat').textContent = '—';
+    document.getElementById('ticket-seat-type').textContent = '—';
+    document.getElementById('route-bar').innerHTML = '';
+    document.getElementById('confirmation-banner').innerHTML = '';
+    document.getElementById('journey-switcher').hidden = true;
+    document.getElementById('matches-grid').innerHTML = '<div class="empty-state" style="grid-column:1/-1;">Add a journey to find matching seats.</div>';
+    document.getElementById('incoming-list').innerHTML = '<div class="empty-state">No incoming exchange requests.</div>';
+    document.getElementById('outgoing-list').innerHTML = '<div class="empty-state">No outgoing exchange requests.</div>';
+    document.getElementById('coach-grid').innerHTML = '';
+    if (countdownTimer) { clearInterval(countdownTimer); countdownTimer = null; }
     return;
   }
 
+  const recordLabel = myJourney.source === 'operator_backed' ? 'Operator-verified' : 'App-managed';
   document.getElementById('topbar-journey-label').textContent = `${myJourney.transportType} · ${myJourney.serviceId} · ${myJourney.travelDate}`;
   document.getElementById('ticket-title').textContent = `${myJourney.serviceName}`;
   document.getElementById('ticket-meta').textContent =
-    `${myJourney.fromStopName} → ${myJourney.toStopName} · ${myJourney.travelDate} · App-managed record (v${myJourney.assignmentVersion})`;
+    `${myJourney.fromStopName} → ${myJourney.toStopName} · ${myJourney.travelDate} · ${recordLabel} (v${myJourney.assignmentVersion})`;
   document.getElementById('ticket-seat').textContent = `Seat ${myJourney.seatNumber}`;
   document.getElementById('ticket-seat-type').textContent = myJourney.seatType;
 
@@ -580,7 +591,21 @@ function renderCoachMap() {
   document.getElementById('coach-grid').innerHTML = rows.join('');
 }
 
+function enableClosedByFallback() {
+  if ('closedBy' in HTMLDialogElement.prototype) return;
+  const outside = (e, d) => {
+    const r = d.getBoundingClientRect();
+    return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+  };
+  for (const dialog of document.querySelectorAll('dialog[closedby="any"]')) {
+    let downOut = false;
+    dialog.addEventListener('pointerdown', (e) => { downOut = outside(e, dialog); });
+    dialog.addEventListener('pointerup', (e) => { if (downOut && outside(e, dialog)) dialog.close(); });
+  }
+}
+
 async function init() {
+  enableClosedByFallback();
   const { data } = await api('/api/v1/services');
   if (data.ok) {
     servicesData = data;
@@ -594,49 +619,59 @@ async function init() {
   document.getElementById('register-form').addEventListener('submit', async (e) => {
     e.preventDefault();
     const errEl = document.getElementById('register-error');
+    const submitBtn = e.target.querySelector('button[type="submit"]');
+    const origText = submitBtn.textContent;
     errEl.hidden = true;
+    submitBtn.disabled = true;
+    submitBtn.textContent = 'Creating account...';
     const fd = new FormData(e.target);
+    try {
+      const authRes = await api('/api/v1/auth/register', {
+        method: 'POST',
+        body: JSON.stringify({
+          displayName: fd.get('displayName'),
+          email: fd.get('email'),
+          password: fd.get('password'),
+        }),
+      });
+      if (!authRes.data.ok) {
+        errEl.textContent = authRes.data.error || 'Registration failed.';
+        errEl.hidden = false;
+        return;
+      }
+      token = authRes.data.token;
+      meUser = authRes.data.user;
+      localStorage.setItem(TOKEN_KEY, token);
 
-    const authRes = await api('/api/v1/auth/register', {
-      method: 'POST',
-      body: JSON.stringify({
-        displayName: fd.get('displayName'),
-        email: fd.get('email'),
-        password: fd.get('password'),
-      }),
-    });
-    if (!authRes.data.ok) {
-      errEl.textContent = authRes.data.error || 'Registration failed.';
-      errEl.hidden = false;
-      return;
+      const jRes = await api('/api/v1/journeys', {
+        method: 'POST',
+        body: JSON.stringify({
+          serviceId: fd.get('serviceId'),
+          travelDate: fd.get('travelDate'),
+          fromStop: fd.get('fromStop'),
+          toStop: fd.get('toStop'),
+          seatNumber: fd.get('seatNumber'),
+          seatType: fd.get('seatType'),
+          preferredSeatType: fd.get('preferredSeatType'),
+          willingToExchange: document.getElementById('r-willing').checked,
+          bookingRef: fd.get('bookingRef'),
+        }),
+      });
+      if (!jRes.data.ok) {
+        errEl.textContent = `${jRes.data.error || 'Seat registration failed.'} Account was created — please pick an available seat or sign in.`;
+        errEl.hidden = false;
+        return;
+      }
+      selectedJourneyId = jRes.data.journey?.id || '';
+      e.target.reset();
+      document.getElementById('r-date').value = '2026-12-26';
+      document.getElementById('r-willing').checked = true;
+      showToast('Account created & seat registered.', 'success');
+      await refreshAll(true);
+    } finally {
+      submitBtn.disabled = false;
+      submitBtn.textContent = origText;
     }
-    token = authRes.data.token;
-    localStorage.setItem(TOKEN_KEY, token);
-
-    const jRes = await api('/api/v1/journeys', {
-      method: 'POST',
-      body: JSON.stringify({
-        serviceId: fd.get('serviceId'),
-        travelDate: fd.get('travelDate'),
-        fromStop: fd.get('fromStop'),
-        toStop: fd.get('toStop'),
-        seatNumber: fd.get('seatNumber'),
-        seatType: fd.get('seatType'),
-        preferredSeatType: fd.get('preferredSeatType'),
-        willingToExchange: document.getElementById('r-willing').checked,
-        bookingRef: fd.get('bookingRef'),
-      }),
-    });
-    if (!jRes.data.ok) {
-      errEl.textContent = jRes.data.error || 'Seat registration failed.';
-      errEl.hidden = false;
-      return;
-    }
-    e.target.reset();
-    document.getElementById('r-date').value = '2026-12-26';
-    document.getElementById('r-willing').checked = true;
-    showToast('Account created & seat registered.', 'success');
-    await refreshAll();
   });
 
   document.getElementById('login-form').addEventListener('submit', async (e) => {
@@ -727,11 +762,27 @@ async function init() {
 
   // Notifications popover & browser alerts (upgrade #8)
   const notifPop = document.getElementById('notif-popover');
-  document.getElementById('notif-toggle-btn').addEventListener('click', () => {
+  const notifBtn = document.getElementById('notif-toggle-btn');
+  notifBtn.addEventListener('click', (e) => {
+    e.stopPropagation();
     notifPop.hidden = !notifPop.hidden;
     if (!notifPop.hidden) {
       unreadNotifs = 0;
       renderNotifications();
+    }
+  });
+  document.addEventListener('click', (e) => {
+    if (!notifPop.hidden && !notifPop.contains(e.target) && e.target !== notifBtn) {
+      notifPop.hidden = true;
+    }
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && !notifPop.hidden) notifPop.hidden = true;
+  });
+  document.getElementById('app-view').addEventListener('keydown', (e) => {
+    if ((e.key === 'Enter' || e.key === ' ') && e.target.matches('[role="button"][data-action]')) {
+      e.preventDefault();
+      e.target.click();
     }
   });
   document.getElementById('enable-browser-notif-btn').addEventListener('click', async () => {

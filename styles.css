@@ -578,11 +578,6 @@ h1, h2, h3, p { margin: 0; }
 .sw-closed { background: #e2e8f0; border-color: #94a3b8; }
 .sw-empty { background: #f8fafc; border-color: #cbd5e1; }
 
-.coach-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(140px, 1fr));
-  gap: 0.7rem;
-}
 .coach-front-bar {
   text-align: center;
   font-size: 0.72rem;
