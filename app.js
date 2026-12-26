@@ -604,13 +604,29 @@ function enableClosedByFallback() {
   }
 }
 
+async function loadServices(retries = 3) {
+  for (let attempt = 1; attempt <= retries; attempt++) {
+    try {
+      const { status, data } = await api('/api/v1/services');
+      if (status === 200 && data.ok && Array.isArray(data.services) && data.services.length > 0) {
+        servicesData = data;
+        populateServiceDropdowns();
+        return true;
+      }
+    } catch {
+      // retry below
+    }
+    if (attempt < retries) {
+      await new Promise((r) => setTimeout(r, 1200 * attempt));
+    }
+  }
+  showToast('Could not load routes from server. Retrying on refresh...', 'error');
+  return false;
+}
+
 async function init() {
   enableClosedByFallback();
-  const { data } = await api('/api/v1/services');
-  if (data.ok) {
-    servicesData = data;
-    populateServiceDropdowns();
-  }
+  await loadServices(3);
 
   document.querySelectorAll('.auth-tab').forEach((b) => b.addEventListener('click', () => switchAuthTab(b.dataset.authTab)));
   document.querySelectorAll('.tab').forEach((b) => b.addEventListener('click', () => switchAppTab(b.dataset.tab)));
@@ -724,8 +740,11 @@ async function init() {
 
   // Add Another Journey modal (upgrade #3)
   const addJDialog = document.getElementById('add-journey-dialog');
-  document.getElementById('add-journey-btn').addEventListener('click', () => {
+  document.getElementById('add-journey-btn').addEventListener('click', async () => {
     document.getElementById('add-journey-error').hidden = true;
+    if (!servicesData.services.length) {
+      await loadServices(2);
+    }
     addJDialog.showModal();
   });
   document.getElementById('close-add-journey-btn').addEventListener('click', () => addJDialog.close());
