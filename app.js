@@ -19,6 +19,7 @@ let seatMap = null;
 let eventSource = null;
 let pollTimer = null;
 let countdownTimer = null;
+let isRefreshing = false;
 let pendingConfirmId = null;
 let pendingRequestTarget = null;
 let notifications = [];
@@ -282,48 +283,66 @@ function showApp() {
 
 async function refreshAll(skipMe = false) {
   if (!token) return showAuth();
+  if (isRefreshing) return;
+  isRefreshing = true;
+  try {
+    if (!skipMe || !meUser) {
+      const meRes = await api('/api/v1/me');
+      if (meRes.status === 401) {
+        token = '';
+        meUser = null;
+        localStorage.removeItem(TOKEN_KEY);
+        return showAuth();
+      }
+      if (!meRes.data.ok) {
+        // Do NOT kick user out on transient network/5xx errors
+        return;
+      }
+      meUser = meRes.data.user;
+    }
 
-  if (!skipMe || !meUser) {
-    const meRes = await api('/api/v1/me');
-    if (meRes.status === 401 || !meRes.data.ok) {
+    const jRes = await api('/api/v1/me/journeys');
+    if (jRes.status === 401) {
       token = '';
+      meUser = null;
       localStorage.removeItem(TOKEN_KEY);
       return showAuth();
     }
-    meUser = meRes.data.user;
-  }
+    if (!jRes.data.ok) return;
 
-  const jRes = await api('/api/v1/me/journeys');
-  myJourneys = jRes.data.journeys || [];
-  if (!myJourneys.some((j) => j.id === selectedJourneyId)) {
-    selectedJourneyId = myJourneys[0]?.id || '';
-  }
-  myJourney = myJourneys.find((j) => j.id === selectedJourneyId) || null;
+    myJourneys = jRes.data.journeys || [];
+    if (!myJourneys.some((j) => j.id === selectedJourneyId)) {
+      selectedJourneyId = myJourneys[0]?.id || '';
+    }
+    myJourney = myJourneys.find((j) => j.id === selectedJourneyId) || null;
 
-  if (myJourney) {
-    const [mRes, cRes, inRes, outRes, mapRes] = await Promise.all([
-      api(`/api/v1/journeys/${encodeURIComponent(myJourney.id)}/matches`),
-      api(`/api/v1/journeys/${encodeURIComponent(myJourney.id)}/chain-matches`),
-      api('/api/v1/exchange-requests?direction=incoming'),
-      api('/api/v1/exchange-requests?direction=outgoing'),
-      api(`/api/v1/services/${encodeURIComponent(myJourney.serviceId)}/seat-map?travelDate=${encodeURIComponent(myJourney.travelDate)}`),
-    ]);
-    matches = mRes.data.matches || [];
-    chainMatches = cRes.data.chains || [];
-    incoming = inRes.data.requests || [];
-    outgoing = outRes.data.requests || [];
-    seatMap = mapRes.data.ok ? mapRes.data : null;
-    detectStatusChanges(incoming, outgoing);
-  } else {
-    matches = [];
-    chainMatches = [];
-    incoming = [];
-    outgoing = [];
-    seatMap = null;
-  }
+    if (myJourney) {
+      const [mRes, cRes, inRes, outRes, mapRes] = await Promise.all([
+        api(`/api/v1/journeys/${encodeURIComponent(myJourney.id)}/matches`),
+        api(`/api/v1/journeys/${encodeURIComponent(myJourney.id)}/chain-matches`),
+        api('/api/v1/exchange-requests?direction=incoming'),
+        api('/api/v1/exchange-requests?direction=outgoing'),
+        api(`/api/v1/services/${encodeURIComponent(myJourney.serviceId)}/seat-map?travelDate=${encodeURIComponent(myJourney.travelDate)}`),
+      ]);
+      if (mRes.data.ok) matches = mRes.data.matches || [];
+      if (cRes.data.ok) chainMatches = cRes.data.chains || [];
+      if (inRes.data.ok) incoming = inRes.data.requests || [];
+      if (outRes.data.ok) outgoing = outRes.data.requests || [];
+      if (mapRes.data.ok) seatMap = mapRes.data;
+      detectStatusChanges(incoming, outgoing);
+    } else {
+      matches = [];
+      chainMatches = [];
+      incoming = [];
+      outgoing = [];
+      seatMap = null;
+    }
 
-  showApp();
-  renderApp();
+    showApp();
+    renderApp();
+  } finally {
+    isRefreshing = false;
+  }
 }
 
 function renderApp() {
