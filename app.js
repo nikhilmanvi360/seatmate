@@ -12,6 +12,7 @@ let myJourneys = [];
 let selectedJourneyId = '';
 let myJourney = null;
 let matches = [];
+let chainMatches = [];
 let incoming = [];
 let outgoing = [];
 let seatMap = null;
@@ -86,6 +87,60 @@ function connectRealtime() {
   pollTimer = setInterval(() => {
     if (token && document.visibilityState === 'visible') refreshAll();
   }, 5000);
+}
+
+function seatPoints(seatType) {
+  return ({ Window: 100, 'Lower Berth': 100, Front: 60, Aisle: 40, 'Upper Berth': 40 })[seatType] || 50;
+}
+
+function parseReason(note) {
+  const s = String(note || '');
+  const m = s.match(/^\[REASON:\s*([^\]]+)\]\s*(.*)$/i);
+  if (m) return { reason: m[1].trim(), text: m[2].trim() };
+  return { reason: '', text: s.trim() };
+}
+
+function buildQrSvg(seedText) {
+  // Deterministic 11x11 inline SVG verification matrix (zero external deps)
+  let hash = 2166136261;
+  for (let i = 0; i < seedText.length; i++) {
+    hash ^= seedText.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  const n = 11;
+  const cell = 10;
+  const rects = [];
+  for (let y = 0; y < n; y++) {
+    for (let x = 0; x < n; x++) {
+      const corner = (x < 3 && y < 3) || (x >= n - 3 && y < 3) || (x < 3 && y >= n - 3);
+      const border = corner && (x === 0 || x === 2 || x === n - 3 || x === n - 1 || y === 0 || y === 2 || y === n - 3 || y === n - 1 || ((x === 1 || x === n - 2) && (y === 1 || y === n - 2)));
+      const bit = (((hash >>> ((x * 7 + y * 13) % 24)) ^ (x * 3 + y * 5)) & 1) === 1;
+      if (corner ? border : bit) {
+        rects.push(`<rect x="${x * cell}" y="${y * cell}" width="${cell}" height="${cell}" rx="1.5" fill="#0f172a"/>`);
+      }
+    }
+  }
+  return `<svg width="${n * cell}" height="${n * cell}" viewBox="0 0 ${n * cell} ${n * cell}" aria-label="Swap pass verification code">${rects.join('')}</svg>`;
+}
+
+function openSwapPass(req) {
+  const isReq = req.requesterJourneyId === myJourney?.id;
+  const oldSeat = isReq ? req.requesterSeatSnapshot : req.recipientSeatSnapshot;
+  const newSeat = isReq ? req.recipientSeatSnapshot : req.requesterSeatSnapshot;
+  const codeText = `${req.id}|${req.serviceId}|${req.travelDate}|${oldSeat}->${newSeat}`;
+  document.getElementById('swap-pass-body').innerHTML = `
+    <div class="swap-pass-qr">${buildQrSvg(codeText)}</div>
+    <div style="font-size: 0.76rem; color: var(--text-muted);">Present to Conductor / TTE for verification</div>
+    <div class="swap-visual" style="width: 100%; justify-content: center; font-size: 1rem;">
+      <span>Old <strong>Seat ${esc(oldSeat)}</strong></span>
+      <span class="swap-arrow">→</span>
+      <span style="color: var(--success);">New <strong>Seat ${esc(newSeat)}</strong></span>
+    </div>
+    <div class="muted">${esc(req.serviceId)} · ${esc(req.travelDate)} · Ref <code>${esc(req.id)}</code></div>
+    <div class="pts-pill">+${seatPoints(isReq ? req.requesterTypeSnapshot : req.recipientTypeSnapshot)} Reward Points Credited</div>
+    <div class="muted" style="font-size: 0.72rem;">Confirmed ${esc(fmtTime(req.completedAt || req.requestedAt))} · App-managed swap record</div>
+  `;
+  document.getElementById('swap-pass-dialog').showModal();
 }
 
 function pushNotification(text) {
@@ -245,19 +300,22 @@ async function refreshAll(skipMe = false) {
   myJourney = myJourneys.find((j) => j.id === selectedJourneyId) || null;
 
   if (myJourney) {
-    const [mRes, inRes, outRes, mapRes] = await Promise.all([
+    const [mRes, cRes, inRes, outRes, mapRes] = await Promise.all([
       api(`/api/v1/journeys/${encodeURIComponent(myJourney.id)}/matches`),
+      api(`/api/v1/journeys/${encodeURIComponent(myJourney.id)}/chain-matches`),
       api('/api/v1/exchange-requests?direction=incoming'),
       api('/api/v1/exchange-requests?direction=outgoing'),
       api(`/api/v1/services/${encodeURIComponent(myJourney.serviceId)}/seat-map?travelDate=${encodeURIComponent(myJourney.travelDate)}`),
     ]);
     matches = mRes.data.matches || [];
+    chainMatches = cRes.data.chains || [];
     incoming = inRes.data.requests || [];
     outgoing = outRes.data.requests || [];
     seatMap = mapRes.data.ok ? mapRes.data : null;
     detectStatusChanges(incoming, outgoing);
   } else {
     matches = [];
+    chainMatches = [];
     incoming = [];
     outgoing = [];
     seatMap = null;
@@ -337,6 +395,17 @@ function renderApp() {
     : myJourney.willingToExchange
       ? 'Visible to eligible co-passengers'
       : 'Hidden from matching list';
+
+  // Calculate loyalty points earned from completed swaps
+  const earnedPts = [...incoming, ...outgoing]
+    .filter((r) => r.status === 'completed')
+    .reduce((sum, r) => sum + seatPoints(r.requesterJourneyId === myJourney.id ? r.requesterTypeSnapshot : r.recipientTypeSnapshot), 0);
+  const ptsEl = document.getElementById('ticket-points');
+  if (ptsEl) ptsEl.textContent = `${earnedPts} pts`;
+  const winEl = document.getElementById('boarding-window-sub');
+  if (winEl) {
+    winEl.textContent = myJourney.isLocked ? 'Hold active · Confirm before departure' : 'Exchange window open (15m cutoff)';
+  }
 
   const svc = servicesData.services.find((s) => s.id === myJourney.serviceId);
   const routeBar = document.getElementById('route-bar');
@@ -432,13 +501,39 @@ function renderMatches() {
           </div>
           <div class="muted">Overlap: <strong>${esc(m.overlap.overlapFrom)} → ${esc(m.overlap.overlapTo)}</strong></div>
           <div class="item-actions" style="justify-content: space-between; align-items: center;">
-            <span class="status-badge ${other.isLocked ? 'badge-locked' : 'badge-open'}">${other.isLocked ? 'Locked' : 'Available'}</span>
+            <div style="display:flex;gap:0.35rem;align-items:center;flex-wrap:wrap;">
+              <span class="status-badge ${other.isLocked ? 'badge-locked' : 'badge-open'}">${other.isLocked ? 'Locked' : 'Available'}</span>
+              <span class="pts-pill">+${esc(m.incentivePoints || seatPoints(myJourney.seatType))} pts</span>
+            </div>
             ${actionHtml}
           </div>
         </article>
       `;
     })
     .join('');
+
+  // Render 3-Way Chain Swap Opportunities (when any exist)
+  const chainWrap = document.getElementById('chain-matches-wrap');
+  if (chainWrap) {
+    if (!chainMatches.length) {
+      chainWrap.innerHTML = '';
+    } else {
+      chainWrap.innerHTML = `
+        <h3 style="font-size:0.95rem;margin-bottom:0.55rem;">3-Way Chain Swap Opportunities</h3>
+        <div class="stack">
+          ${chainMatches.map((ch) => `
+            <div class="chain-card">
+              <div class="muted" style="color:#3730a3;font-weight:700;">Multi-passenger preference cycle detected</div>
+              <div class="chain-flow">
+                ${ch.legs.map((l) => `<span><strong>${esc(l.role)}</strong> (Seat ${esc(l.seatNumber)} ${esc(l.seatType)} → wants ${esc(l.wants)})</span>`).join(' <span class="swap-arrow">→</span> ')}
+                <span class="swap-arrow">→</span> <span><strong>Back to You</strong></span>
+              </div>
+            </div>
+          `).join('')}
+        </div>
+      `;
+    }
+  }
 }
 
 function statusBadge(status) {
@@ -483,12 +578,19 @@ function renderRequests() {
               <button type="button" class="btn btn-danger btn-sm" data-action="cancel" data-id="${esc(r.id)}">Cancel &amp; Release</button>
             </div>
           `;
+        } else if (r.status === 'completed') {
+          actions = `<div class="item-actions"><button type="button" class="btn btn-primary btn-sm" data-action="view-pass" data-id="${esc(r.id)}">View Swap Pass</button></div>`;
         }
+        const parsedNote = parseReason(r.note);
         return `
           <div class="item-card is-${esc(r.status)}">
             <div class="item-top">
               <div><div class="item-title">${esc(r.requesterName)}</div><div class="muted">${esc(r.id)} · ${esc(fmtTime(r.requestedAt))}</div></div>
               ${statusBadge(r.status)}
+            </div>
+            <div style="display:flex;gap:0.4rem;flex-wrap:wrap;align-items:center;">
+              ${parsedNote.reason ? `<span class="reason-pill">${esc(parsedNote.reason)}</span>` : ''}
+              <span class="pts-pill">+${seatPoints(r.recipientTypeSnapshot)} pts reward</span>
             </div>
             <div class="swap-visual">
               <span><strong>Seat ${esc(r.requesterSeatSnapshot)}</strong> (${esc(r.requesterTypeSnapshot)})</span>
@@ -496,7 +598,7 @@ function renderRequests() {
               <span><strong>Your Seat ${esc(r.recipientSeatSnapshot)}</strong> (${esc(r.recipientTypeSnapshot)})</span>
             </div>
             <div class="muted">Shared segment: <strong>${esc(overlapText)}</strong></div>
-            ${r.note ? `<div class="muted">“${esc(r.note)}”</div>` : ''}
+            ${parsedNote.text ? `<div class="muted">“${esc(parsedNote.text)}”</div>` : ''}
             ${r.resolutionReason ? `<div class="reason-box">${esc(r.resolutionReason)}</div>` : ''}
             ${actions}
           </div>
@@ -521,13 +623,17 @@ function renderRequests() {
               <button type="button" class="btn btn-danger btn-sm" data-action="cancel" data-id="${esc(r.id)}">Cancel &amp; Release</button>
             </div>
           `;
+        } else if (r.status === 'completed') {
+          actions = `<div class="item-actions"><button type="button" class="btn btn-primary btn-sm" data-action="view-pass" data-id="${esc(r.id)}">View Swap Pass</button></div>`;
         }
+        const parsedOut = parseReason(r.note);
         return `
           <div class="item-card is-${esc(r.status)}">
             <div class="item-top">
               <div><div class="item-title">To ${esc(r.recipientName)}</div><div class="muted">${esc(r.id)} · ${esc(fmtTime(r.requestedAt))}</div></div>
               ${statusBadge(r.status)}
             </div>
+            ${parsedOut.reason ? `<div><span class="reason-pill">${esc(parsedOut.reason)}</span></div>` : ''}
             <div class="swap-visual">
               <span><strong>Your Seat ${esc(r.requesterSeatSnapshot)}</strong> (${esc(r.requesterTypeSnapshot)})</span>
               <span class="swap-arrow">⇄</span>
@@ -856,6 +962,11 @@ async function init() {
     }
 
     const rid = btn.dataset.id;
+    if (action === 'view-pass') {
+      const r = [...incoming, ...outgoing].find((x) => x.id === rid);
+      if (r) openSwapPass(r);
+      return;
+    }
     if (action === 'accept') {
       const res = await api(`/api/v1/exchange-requests/${encodeURIComponent(rid)}/accept`, { method: 'POST', body: '{}' }, true);
       if (res.data.ok) {
@@ -898,17 +1009,21 @@ async function init() {
     }
   });
 
+  document.getElementById('close-pass-btn').addEventListener('click', () => document.getElementById('swap-pass-dialog').close());
   document.getElementById('close-request-btn').addEventListener('click', () => reqDialog.close());
   document.getElementById('cancel-request-btn').addEventListener('click', () => reqDialog.close());
   document.getElementById('send-request-form').addEventListener('submit', async (e) => {
     e.preventDefault();
     if (!pendingRequestTarget || !myJourney) return;
+    const reason = document.getElementById('req-reason').value;
+    const extraNote = document.getElementById('req-note').value.trim();
+    const combinedNote = `[REASON: ${reason}] ${extraNote}`.trim();
     const res = await api('/api/v1/exchange-requests', {
       method: 'POST',
       body: JSON.stringify({
         requesterJourneyId: myJourney.id,
         recipientJourneyId: pendingRequestTarget,
-        note: document.getElementById('req-note').value.trim(),
+        note: combinedNote,
       }),
     }, true);
     reqDialog.close();

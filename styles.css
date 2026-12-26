@@ -338,7 +338,7 @@ h1, h2, h3, p { margin: 0; }
 /* KPI Row */
 .kpi-row {
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
+  grid-template-columns: repeat(4, 1fr);
   gap: 0.85rem;
   margin-bottom: 1rem;
 }
@@ -693,6 +693,65 @@ h1, h2, h3, p { margin: 0; }
   border: 1px solid var(--border);
   border-radius: 8px;
   padding: 0.45rem 0.6rem;
+}
+
+/* Reason tags, loyalty points, 3-way chains & QR swap pass */
+.reason-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.28rem;
+  font-size: 0.72rem;
+  font-weight: 700;
+  color: #6d28d9;
+  background: #f5f3ff;
+  border: 1px solid #ddd6fe;
+  padding: 0.18rem 0.52rem;
+  border-radius: 999px;
+}
+.pts-pill {
+  display: inline-flex;
+  align-items: center;
+  font-size: 0.71rem;
+  font-weight: 800;
+  color: #065f46;
+  background: #d1fae5;
+  border: 1px solid #6ee7b7;
+  padding: 0.18rem 0.5rem;
+  border-radius: 999px;
+}
+.chain-card {
+  border: 1px dashed #6366f1;
+  background: #eef2ff;
+  border-radius: 10px;
+  padding: 0.8rem 0.95rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+}
+.chain-flow {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  flex-wrap: wrap;
+  font-size: 0.82rem;
+  font-weight: 600;
+}
+.swap-pass-card {
+  border: 2px dashed var(--border-strong);
+  border-radius: 14px;
+  background: var(--surface-subtle);
+  padding: 1rem;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.7rem;
+  text-align: center;
+}
+.swap-pass-qr {
+  background: #fff;
+  padding: 0.65rem;
+  border-radius: 10px;
+  border: 1px solid var(--border);
 }
 
 @media (max-width: 680px) {

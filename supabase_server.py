@@ -332,6 +332,21 @@ def segments_overlap(a_from: int, a_to: int, b_from: int, b_to: int) -> tuple[bo
     return start < end, start, end
 
 
+def mask_display_name(name: str) -> str:
+    parts = str(name or "Passenger").strip().split()
+    masked = []
+    for p in parts:
+        if len(p) <= 2:
+            masked.append(p[0] + "*")
+        else:
+            masked.append(p[0] + "*" * min(4, len(p) - 2) + p[-1])
+    return " ".join(masked)
+
+
+def incentive_points(seat_type: str) -> int:
+    return {"Window": 100, "Lower Berth": 100, "Front": 60, "Aisle": 40, "Upper Berth": 40}.get(seat_type, 50)
+
+
 def eval_pref(req_seat: str, req_pref: str, tgt_seat: str, tgt_pref: str) -> dict[str, Any]:
     a = tgt_seat == req_pref
     b = req_seat == tgt_pref
@@ -566,14 +581,72 @@ class SupabaseSeatmateHandler(BaseHTTPRequestHandler):
                     None,
                 )
                 o_ser = serialize_journey_row(other, svc_map, user_map, sa_map, lock_by_j)
+                # Privacy layer: mask name until a request is accepted or completed
+                revealed = bool(existing and existing["status"] in ("accepted", "completed"))
+                if not revealed and user["role"] != "admin":
+                    o_ser["displayName"] = mask_display_name(o_ser["displayName"])
                 matches.append({
                     "journey": o_ser,
                     "overlap": {"overlapFrom": stops[s_i] if stops else "", "overlapTo": stops[e_i] if stops else "", "overlapLegs": e_i - s_i},
                     "preference": pref,
+                    "incentivePoints": incentive_points(me_sa.get("seat_type", "")),
                     "existingRequest": {"id": existing["id"], "status": existing["status"]} if existing else None,
                 })
             matches.sort(key=lambda x: (1 if x["journey"]["isLocked"] else 0, -x["preference"]["score"], -x["overlap"]["overlapLegs"]))
             return self.send_json(HTTPStatus.OK, {"ok": True, "matches": matches}, corr)
+
+        m = re.fullmatch(r"/api/v1/journeys/([^/]+)/chain-matches", path)
+        if m:
+            # 3-Way Chain Swap Cycle Detector (A wants B's seat, B wants C's seat, C wants A's seat)
+            jid = urllib.parse.unquote(m.group(1))
+            user = get_auth_user(self.headers.get("Authorization", ""))
+            if not user:
+                return self.send_json(HTTPStatus.UNAUTHORIZED, {"ok": False, "error": "Authentication required."}, corr)
+            svc_map, user_map, sa_map, lock_by_j, _ = load_lookups()
+            _, jrows = sb_request("GET", f"/rest/v1/journeys?id=eq.{urllib.parse.quote(jid)}&select=*")
+            if not jrows:
+                return self.send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Journey not found."}, corr)
+            me_j = jrows[0]
+            if me_j["user_id"] != user["id"] and user["role"] != "admin":
+                return self.send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "Forbidden."}, corr)
+            me_sa = sa_map.get(jid, {})
+            _, cands = sb_request(
+                "GET",
+                f"/rest/v1/journeys?service_id=eq.{urllib.parse.quote(me_j['service_id'])}&travel_date=eq.{urllib.parse.quote(me_j['travel_date'])}&willing_to_exchange=eq.true&id=neq.{urllib.parse.quote(jid)}&select=*",
+            )
+            eligible = [c for c in (cands or []) if c["id"] not in lock_by_j and segments_overlap(me_j["from_stop_index"], me_j["to_stop_index"], c["from_stop_index"], c["to_stop_index"])[0]]
+            chains = []
+            seen_cycles: set[tuple[str, str]] = set()
+            for b in eligible:
+                b_sa = sa_map.get(b["id"], {})
+                if b_sa.get("seat_type") != me_j["preferred_seat_type"]:
+                    continue
+                for c in eligible:
+                    if c["id"] == b["id"]:
+                        continue
+                    c_sa = sa_map.get(c["id"], {})
+                    if c_sa.get("seat_type") != b["preferred_seat_type"]:
+                        continue
+                    if me_sa.get("seat_type") != c["preferred_seat_type"]:
+                        continue
+                    if not segments_overlap(b["from_stop_index"], b["to_stop_index"], c["from_stop_index"], c["to_stop_index"])[0]:
+                        continue
+                    key = (b["id"], c["id"])
+                    if key in seen_cycles:
+                        continue
+                    seen_cycles.add(key)
+                    chains.append({
+                        "legs": [
+                            {"role": "You", "seatNumber": me_sa.get("seat_number"), "seatType": me_sa.get("seat_type"), "wants": me_j["preferred_seat_type"]},
+                            {"role": mask_display_name(user_map.get(b["user_id"], {}).get("display_name", "Passenger")), "journeyId": b["id"], "seatNumber": b_sa.get("seat_number"), "seatType": b_sa.get("seat_type"), "wants": b["preferred_seat_type"]},
+                            {"role": mask_display_name(user_map.get(c["user_id"], {}).get("display_name", "Passenger")), "journeyId": c["id"], "seatNumber": c_sa.get("seat_number"), "seatType": c_sa.get("seat_type"), "wants": c["preferred_seat_type"]},
+                        ]
+                    })
+                    if len(chains) >= 5:
+                        break
+                if len(chains) >= 5:
+                    break
+            return self.send_json(HTTPStatus.OK, {"ok": True, "chains": chains}, corr)
 
         m = re.fullmatch(r"/api/v1/services/([^/]+)/seat-map", path)
         if m:

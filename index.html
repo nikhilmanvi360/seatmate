@@ -215,6 +215,11 @@
             </label>
             <span class="kpi-sub" id="willing-sub">Visible to co-passengers</span>
           </div>
+          <div class="kpi">
+            <span class="kpi-label">Rewards &amp; Window</span>
+            <strong class="kpi-value" id="ticket-points" style="color: var(--success);">0 pts</strong>
+            <span class="kpi-sub" id="boarding-window-sub">Exchange window open</span>
+          </div>
         </div>
 
         <div class="route-bar" id="route-bar"></div>
@@ -250,6 +255,7 @@
             </label>
           </div>
           <div id="matches-grid" class="matches-grid"></div>
+          <div id="chain-matches-wrap" style="margin-top: 1.15rem;"></div>
         </article>
       </section>
 
@@ -331,13 +337,36 @@
     <form id="send-request-form" class="stack">
       <div id="request-target-summary"></div>
       <div class="field">
-        <label for="req-note">Message to co-passenger (optional)</label>
-        <input id="req-note" type="text" placeholder="e.g. Travelling with family, would appreciate a window seat." />
+        <label for="req-reason">Reason for Exchange *</label>
+        <select id="req-reason">
+          <option value="Travelling with Family">Travelling with Family / Friends</option>
+          <option value="Medical / Elderly">Medical / Elderly Accessibility</option>
+          <option value="Motion Sickness">Motion Sickness (Need Window)</option>
+          <option value="Legroom / Aisle">Legroom / Frequent Aisle Access</option>
+          <option value="Near Power Outlet">Near Power Outlet / Work</option>
+          <option value="Personal Preference">Personal Comfort Preference</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="req-note">Additional note (optional)</label>
+        <input id="req-note" type="text" placeholder="e.g. Would really appreciate switching seats!" />
       </div>
       <div class="modal-actions">
         <button type="button" class="btn btn-ghost" id="cancel-request-btn">Cancel</button>
         <button type="submit" class="btn btn-primary">Send Request</button>
       </div>
+    </form>
+  </dialog>
+
+  <!-- Digital Swap Pass Modal (for Conductor / TTE verification) -->
+  <dialog id="swap-pass-dialog" class="modal" closedby="any" aria-labelledby="swap-pass-title">
+    <div class="modal-head">
+      <h1 id="swap-pass-title">Digital Seat Swap Pass</h1>
+      <button type="button" class="icon-btn" id="close-pass-btn" aria-label="Close">&times;</button>
+    </div>
+    <div id="swap-pass-body" class="swap-pass-card"></div>
+    <form method="dialog" class="modal-actions">
+      <button value="close" class="btn btn-primary" autofocus>Done</button>
     </form>
   </dialog>
 
