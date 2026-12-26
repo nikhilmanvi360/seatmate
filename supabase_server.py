@@ -391,11 +391,12 @@ def load_lookups() -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], dict
         _, assignments = f_sa.result()
         _, locks = f_lck.result()
 
-    svc_map = {s["id"]: s for s in (services or [])}
-    user_map = {u["id"]: u for u in (users or [])}
-    sa_map = {a["journey_id"]: a for a in (assignments or [])}
-    lock_by_j = {l["journey_id"]: {"id": l["id"], "requestId": l["request_id"], "lockedSeat": l["locked_seat"], "expiry": l["expires_at"]} for l in (locks or [])}
-    result = (svc_map, user_map, sa_map, lock_by_j, (locks or []))
+    svc_map = {s["id"]: s for s in (services if isinstance(services, list) else [])}
+    user_map = {u["id"]: u for u in (users if isinstance(users, list) else [])}
+    sa_map = {a["journey_id"]: a for a in (assignments if isinstance(assignments, list) else [])}
+    lock_list = locks if isinstance(locks, list) else []
+    lock_by_j = {l["journey_id"]: {"id": l["id"], "requestId": l["request_id"], "lockedSeat": l["locked_seat"], "expiry": l["expires_at"]} for l in lock_list}
+    result = (svc_map, user_map, sa_map, lock_by_j, lock_list)
     with _lookup_cache_lock:
         _lookup_cache = (now + LOOKUP_CACHE_TTL, result)
     return result
@@ -488,7 +489,15 @@ class SupabaseSeatmateHandler(BaseHTTPRequestHandler):
             return self.handle_sse()
 
         if path == "/api/v1/services":
-            _, rows = sb_request("GET", "/rest/v1/services?order=id.asc&select=*")
+            st, rows = sb_request("GET", "/rest/v1/services?order=id.asc&select=*")
+            if st != 200 or not isinstance(rows, list):
+                err_msg = rows.get("message") if isinstance(rows, dict) else str(rows)
+                print(f"[ERROR] /api/v1/services Supabase returned {st}: {err_msg}")
+                return self.send_json(
+                    HTTPStatus.BAD_GATEWAY,
+                    {"ok": False, "error": f"Supabase error ({st}): {err_msg}", "seatTypes": SEAT_TYPES},
+                    corr,
+                )
             svcs = [
                 {
                     "id": r["id"],
@@ -500,7 +509,7 @@ class SupabaseSeatmateHandler(BaseHTTPRequestHandler):
                     "seatLayout": r["seat_layout"],
                     "source": r["source"],
                 }
-                for r in (rows or [])
+                for r in rows
             ]
             return self.send_json(HTTPStatus.OK, {"ok": True, "services": svcs, "seatTypes": SEAT_TYPES}, corr)
 
