@@ -719,7 +719,10 @@ function renderCoachMap() {
   };
 
   const rows = [];
-  for (let i = 0; i < layout.length; i += 4) {
+  const hasFiveSeatBench = layout.length === 45;
+  const standardCount = hasFiveSeatBench ? 40 : layout.length;
+
+  for (let i = 0; i < standardCount; i += 4) {
     const rowNum = Math.floor(i / 4) + 1;
     rows.push(`
       <div class="coach-row">
@@ -728,6 +731,18 @@ function renderCoachMap() {
         <div class="aisle-gap"><span class="aisle-row-num">R${rowNum}</span></div>
         ${tileHtml(layout[i + 2])}
         ${tileHtml(layout[i + 3])}
+      </div>
+    `);
+  }
+
+  if (hasFiveSeatBench) {
+    rows.push(`
+      <div class="coach-exit-strip">
+        <span>↖ REAR DOOR</span>
+        <span>REAR 5-SEATER BENCH (41–45)</span>
+      </div>
+      <div class="coach-row-5">
+        ${layout.slice(40, 45).map((s) => tileHtml(s)).join('')}
       </div>
     `);
   }

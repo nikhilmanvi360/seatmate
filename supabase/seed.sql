@@ -52,12 +52,17 @@ VALUES
   'BUS-18 Volvo AC Sleeper',
   '["City Hub","Tech Park","University Gate","Airport Road","Westend"]'::jsonb,
   '[
-    {"number":"1A","type":"Front"},{"number":"1B","type":"Front"},
-    {"number":"2A","type":"Window"},{"number":"2B","type":"Aisle"},
-    {"number":"3A","type":"Window"},{"number":"3B","type":"Aisle"},
-    {"number":"4A","type":"Aisle"},{"number":"4B","type":"Window"},
-    {"number":"5A","type":"Window"},{"number":"5B","type":"Aisle"},
-    {"number":"6A","type":"Lower Berth"},{"number":"6B","type":"Upper Berth"}
+    {"number":"1","type":"Front"},{"number":"2","type":"Front"},{"number":"3","type":"Front"},{"number":"4","type":"Front"},
+    {"number":"5","type":"Window"},{"number":"6","type":"Aisle"},{"number":"7","type":"Aisle"},{"number":"8","type":"Window"},
+    {"number":"9","type":"Window"},{"number":"10","type":"Aisle"},{"number":"11","type":"Aisle"},{"number":"12","type":"Window"},
+    {"number":"13","type":"Window"},{"number":"14","type":"Aisle"},{"number":"15","type":"Aisle"},{"number":"16","type":"Window"},
+    {"number":"17","type":"Window"},{"number":"18","type":"Aisle"},{"number":"19","type":"Aisle"},{"number":"20","type":"Window"},
+    {"number":"21","type":"Window"},{"number":"22","type":"Aisle"},{"number":"23","type":"Aisle"},{"number":"24","type":"Window"},
+    {"number":"25","type":"Window"},{"number":"26","type":"Aisle"},{"number":"27","type":"Aisle"},{"number":"28","type":"Window"},
+    {"number":"29","type":"Window"},{"number":"30","type":"Aisle"},{"number":"31","type":"Aisle"},{"number":"32","type":"Window"},
+    {"number":"33","type":"Window"},{"number":"34","type":"Aisle"},{"number":"35","type":"Aisle"},{"number":"36","type":"Window"},
+    {"number":"37","type":"Window"},{"number":"38","type":"Aisle"},{"number":"39","type":"Aisle"},{"number":"40","type":"Window"},
+    {"number":"41","type":"Window"},{"number":"42","type":"Aisle"},{"number":"43","type":"Aisle"},{"number":"44","type":"Aisle"},{"number":"45","type":"Window"}
   ]'::jsonb,
   'app_managed'
 )

@@ -675,6 +675,24 @@ h1, h2, h3, p { margin: 0; }
   gap: 0.55rem;
   align-items: stretch;
 }
+.coach-row-5 {
+  display: grid;
+  grid-template-columns: repeat(5, 1fr);
+  gap: 0.48rem;
+  align-items: stretch;
+}
+.coach-exit-strip {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 0.66rem;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  color: #475569;
+  padding: 0.25rem 0.5rem;
+  border-top: 1px dashed #cbd5e1;
+  margin-top: 0.25rem;
+}
 .aisle-gap {
   display: flex;
   flex-direction: column;
