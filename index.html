@@ -1,0 +1,328 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SeatSwap — Bus &amp; Train Seat Exchange</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <!-- Auth / Booking Verification View -->
+  <div id="auth-view" class="auth-shell">
+    <header class="auth-header">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">⇄</div>
+        <div>
+          <span class="brand-title">SeatSwap</span>
+          <span class="brand-sub">Bus &amp; Rail Seat Exchange</span>
+        </div>
+      </div>
+      <span class="subdomain-tag">swap.transit.app</span>
+    </header>
+
+    <main class="auth-main">
+      <section class="auth-hero">
+        <h1>Exchange your confirmed seat with verified co-passengers.</h1>
+        <p>
+          Same route. Same travel date. Overlapping journey. Seats are atomically locked during confirmation so no seat is ever double-assigned.
+        </p>
+        <ul class="hero-points">
+          <li>Real-time matching by Window, Aisle, Front, Lower &amp; Upper Berth</li>
+          <li>Instant notifications across desktop and mobile devices</li>
+          <li>Two-step locked confirmation — seats swap only when finalized</li>
+        </ul>
+      </section>
+
+      <section class="auth-card" aria-label="Account sign in">
+        <div class="auth-tabs" role="tablist">
+          <button type="button" role="tab" class="auth-tab is-active" id="auth-tab-register" aria-selected="true" data-auth-tab="register">
+            Create Account
+          </button>
+          <button type="button" role="tab" class="auth-tab" id="auth-tab-login" aria-selected="false" data-auth-tab="login">
+            Sign In
+          </button>
+        </div>
+
+        <!-- Register Account + First Journey Form -->
+        <form id="register-form" class="form-grid">
+          <div class="field form-full">
+            <label for="r-name">Display Name *</label>
+            <input id="r-name" name="displayName" type="text" required placeholder="Full name" autocomplete="name" />
+          </div>
+
+          <div class="field">
+            <label for="r-email">Email *</label>
+            <input id="r-email" name="email" type="email" required placeholder="you@example.com" autocomplete="email" />
+          </div>
+
+          <div class="field">
+            <label for="r-password">Password * (min 6 chars)</label>
+            <input id="r-password" name="password" type="password" minlength="6" required placeholder="Create password" autocomplete="new-password" />
+          </div>
+
+          <div class="field form-full">
+            <label for="r-journey">Bus / Train Service *</label>
+            <select id="r-journey" name="serviceId" required></select>
+          </div>
+
+          <div class="field">
+            <label for="r-date">Travel Date *</label>
+            <input id="r-date" name="travelDate" type="date" required value="2026-12-26" />
+          </div>
+
+          <div class="field">
+            <label for="r-booking-ref">Booking Ref (optional, tokenized)</label>
+            <input id="r-booking-ref" name="bookingRef" type="text" placeholder="Never exposed in APIs/logs" />
+          </div>
+
+          <div class="field">
+            <label for="r-boarding">Boarding Stop *</label>
+            <select id="r-boarding" name="fromStop" required></select>
+          </div>
+
+          <div class="field">
+            <label for="r-destination">Destination Stop *</label>
+            <select id="r-destination" name="toStop" required></select>
+          </div>
+
+          <div class="field">
+            <label for="r-seat-num">Current Seat No. *</label>
+            <input id="r-seat-num" name="seatNumber" type="text" required placeholder="e.g. 25, 12, 2A" />
+          </div>
+
+          <div class="field">
+            <label for="r-seat-type">Current Seat Type *</label>
+            <select id="r-seat-type" name="seatType" required></select>
+          </div>
+
+          <div class="field">
+            <label for="r-pref-type">Preferred Seat Type *</label>
+            <select id="r-pref-type" name="preferredSeatType" required></select>
+          </div>
+
+          <div class="field field-end">
+            <label class="checkbox-inline" for="r-willing">
+              <input id="r-willing" name="willingToExchange" type="checkbox" checked />
+              <span>Opt in to exchange</span>
+            </label>
+          </div>
+
+          <div id="register-error" class="alert-error form-full" role="alert" hidden></div>
+
+          <button type="submit" class="btn btn-primary btn-block form-full">
+            Create Account &amp; Register Seat
+          </button>
+          <p class="muted form-full" style="font-size: 0.74rem; text-align: center;">
+            App-managed records — does not modify a real carrier reservation until an operator API is integrated.
+          </p>
+        </form>
+
+        <!-- Sign In Form -->
+        <form id="login-form" class="stack" hidden>
+          <div class="field">
+            <label for="l-email">Email *</label>
+            <input id="l-email" name="email" type="email" required placeholder="you@example.com" autocomplete="email" />
+          </div>
+          <div class="field">
+            <label for="l-password">Password *</label>
+            <input id="l-password" name="password" type="password" required placeholder="Your password" autocomplete="current-password" />
+          </div>
+          <div id="login-error" class="alert-error" role="alert" hidden></div>
+          <button type="submit" class="btn btn-primary btn-block">
+            Sign In
+          </button>
+        </form>
+      </section>
+    </main>
+
+    <footer class="auth-footer">
+      <span>SeatSwap · Verified Seat Exchange Extension</span>
+      <a href="/admin" class="subtle-link">Operations Console</a>
+    </footer>
+  </div>
+
+  <!-- Authenticated Passenger App View -->
+  <div id="app-view" hidden>
+    <header class="topbar">
+      <div class="topbar-inner">
+        <div class="brand">
+          <div class="brand-mark" aria-hidden="true">⇄</div>
+          <div>
+            <span class="brand-title">SeatSwap</span>
+            <span class="brand-sub" id="topbar-journey-label"></span>
+          </div>
+        </div>
+
+        <div class="topbar-right">
+          <span class="live-indicator" id="live-indicator" title="Real-time server sync">
+            <i class="live-dot"></i> Live
+          </span>
+          <div class="user-chip">
+            <strong id="topbar-user-name"></strong>
+            <span id="topbar-user-id"></span>
+          </div>
+          <button type="button" class="btn btn-ghost btn-sm" id="signout-btn">Sign Out</button>
+        </div>
+      </div>
+    </header>
+
+    <main class="container">
+      <!-- My Confirmed Ticket Summary -->
+      <section class="card ticket-card" aria-label="Your ticket and seat preference">
+        <div class="ticket-head">
+          <div>
+            <span class="eyebrow">Confirmed Booking</span>
+            <h1 id="ticket-title">—</h1>
+            <p class="muted" id="ticket-meta">—</p>
+          </div>
+          <span class="status-badge" id="ticket-status-badge">Available</span>
+        </div>
+
+        <div class="kpi-row">
+          <div class="kpi">
+            <span class="kpi-label">Your Seat</span>
+            <strong class="kpi-value" id="ticket-seat">—</strong>
+            <span class="kpi-sub" id="ticket-seat-type">—</span>
+          </div>
+          <div class="kpi">
+            <span class="kpi-label">Preferred Seat</span>
+            <select id="pref-select" class="compact-select" aria-label="Preferred seat type"></select>
+            <span class="kpi-sub">Updates compatible matches</span>
+          </div>
+          <div class="kpi">
+            <span class="kpi-label">Exchange Availability</span>
+            <label class="toggle" for="willing-toggle">
+              <input type="checkbox" id="willing-toggle" />
+              <span class="toggle-track" aria-hidden="true"></span>
+              <span class="toggle-label" id="willing-label">Open</span>
+            </label>
+            <span class="kpi-sub" id="willing-sub">Visible to co-passengers</span>
+          </div>
+        </div>
+
+        <div class="route-bar" id="route-bar"></div>
+      </section>
+
+      <!-- Active Lock / Pending Confirmation Banner -->
+      <div id="confirmation-banner"></div>
+
+      <!-- Navigation Tabs -->
+      <nav class="tabs" role="tablist" aria-label="Seat exchange sections">
+        <button type="button" role="tab" class="tab is-active" id="tab-matches" aria-selected="true" data-tab="matches">
+          Matching Seats <span class="tab-badge" id="badge-matches">0</span>
+        </button>
+        <button type="button" role="tab" class="tab" id="tab-requests" aria-selected="false" data-tab="requests">
+          My Requests <span class="tab-badge" id="badge-requests">0</span>
+        </button>
+        <button type="button" role="tab" class="tab" id="tab-coach" aria-selected="false" data-tab="coach">
+          Coach Seat Map
+        </button>
+      </nav>
+
+      <!-- Panel: Matching Seats -->
+      <section id="panel-matches" role="tabpanel" aria-labelledby="tab-matches" class="tab-panel">
+        <article class="card">
+          <div class="card-head">
+            <div>
+              <h2>Compatible Co-Passengers</h2>
+              <p class="muted" id="matches-sub">Showing passengers on your route and date with overlapping segments.</p>
+            </div>
+            <label class="checkbox-inline">
+              <input type="checkbox" id="mutual-only-toggle" />
+              <span>Mutual match only</span>
+            </label>
+          </div>
+          <div id="matches-grid" class="matches-grid"></div>
+        </article>
+      </section>
+
+      <!-- Panel: Requests -->
+      <section id="panel-requests" role="tabpanel" aria-labelledby="tab-requests" class="tab-panel" hidden>
+        <div class="two-col">
+          <article class="card">
+            <div class="card-head">
+              <div>
+                <h2>Incoming Requests</h2>
+                <p class="muted">Review details and accept only one exchange. Accepting locks both seats.</p>
+              </div>
+            </div>
+            <div id="incoming-list" class="stack"></div>
+          </article>
+
+          <article class="card">
+            <div class="card-head">
+              <div>
+                <h2>Sent Requests</h2>
+                <p class="muted">Live status of exchange requests you have sent.</p>
+              </div>
+            </div>
+            <div id="outgoing-list" class="stack"></div>
+          </article>
+        </div>
+      </section>
+
+      <!-- Panel: Coach Seat Map -->
+      <section id="panel-coach" role="tabpanel" aria-labelledby="tab-coach" class="tab-panel" hidden>
+        <article class="card">
+          <div class="card-head">
+            <div>
+              <h2 id="coach-title">Coach Seat Map</h2>
+              <p class="muted">Live seat status synchronized across all passengers.</p>
+            </div>
+            <div class="legend">
+              <span><i class="swatch sw-you"></i> Your Seat</span>
+              <span><i class="swatch sw-open"></i> Open</span>
+              <span><i class="swatch sw-locked"></i> Locked</span>
+              <span><i class="swatch sw-closed"></i> Unavailable</span>
+              <span><i class="swatch sw-empty"></i> Unlisted</span>
+            </div>
+          </div>
+          <div id="coach-grid" class="coach-grid"></div>
+        </article>
+      </section>
+    </main>
+
+    <footer class="app-footer">
+      <span>SeatSwap · Real-time atomic seat exchange</span>
+      <a href="/admin" class="subtle-link">Operations Console</a>
+    </footer>
+  </div>
+
+  <!-- Toast notifications -->
+  <div id="toast-region" class="toast-region" role="status" aria-live="polite" aria-atomic="true"></div>
+
+  <!-- Confirm Exchange Modal -->
+  <dialog id="confirm-dialog" class="modal" closedby="any" aria-labelledby="confirm-title">
+    <div class="modal-head">
+      <h1 id="confirm-title">Confirm Final Seat Swap</h1>
+      <button type="button" class="icon-btn" id="close-confirm-btn" aria-label="Close">&times;</button>
+    </div>
+    <div id="confirm-body" class="confirm-body"></div>
+    <form method="dialog" class="modal-actions">
+      <button value="cancel" class="btn btn-ghost" autofocus>Cancel</button>
+      <button value="confirm" class="btn btn-success">Confirm Swap</button>
+    </form>
+  </dialog>
+
+  <!-- Send Request Note Modal -->
+  <dialog id="request-dialog" class="modal" closedby="any" aria-labelledby="request-title">
+    <div class="modal-head">
+      <h1 id="request-title">Send Exchange Request</h1>
+      <button type="button" class="icon-btn" id="close-request-btn" aria-label="Close">&times;</button>
+    </div>
+    <form id="send-request-form" class="stack">
+      <div id="request-target-summary"></div>
+      <div class="field">
+        <label for="req-note">Message to co-passenger (optional)</label>
+        <input id="req-note" type="text" placeholder="e.g. Travelling with family, would appreciate a window seat." />
+      </div>
+      <div class="modal-actions">
+        <button type="button" class="btn btn-ghost" id="cancel-request-btn">Cancel</button>
+        <button type="submit" class="btn btn-primary">Send Request</button>
+      </div>
+    </form>
+  </dialog>
+
+  <script type="module" src="app.js"></script>
+</body>
+</html>

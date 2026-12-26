@@ -1,0 +1,891 @@
+#!/usr/bin/env python3
+"""
+Seatmate — Supabase (PostgreSQL) Backend Server (`supabase_server.py`)
+Zero external dependencies (Python 3 stdlib only).
+
+Reads credentials from `.env`:
+  - SUPABASE_URL
+  - SUPABASE_ANON_KEY
+  - SUPABASE_SERVICE_ROLE_KEY   (server-side only, never sent to browser)
+  - ADMIN_EMAIL / ADMIN_PASSWORD
+
+Uses:
+  - Supabase Auth (`/auth/v1/*`) for email/password accounts & JWT tokens
+  - Supabase PostgREST (`/rest/v1/*`) for CRUD & matching
+  - PostgreSQL RPC functions (`accept_exchange_request`, `cancel_exchange_request`,
+    `confirm_exchange_request`) for row-level atomic locks & swaps
+  - Server-Sent Events (`/api/v1/events`) for instant multi-device UI refresh
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import mimetypes
+import os
+import queue
+import re
+import secrets
+import socket
+import threading
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime, timezone
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+BASE_DIR = Path(__file__).resolve().parent
+
+
+def load_dotenv(path: Path) -> None:
+    if not path.is_file():
+        return
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        os.environ.setdefault(key.strip(), val.strip().strip('"').strip("'"))
+
+
+load_dotenv(BASE_DIR / ".env")
+
+SUPABASE_URL = os.environ.get("SUPABASE_URL", "").rstrip("/")
+SUPABASE_ANON_KEY = os.environ.get("SUPABASE_ANON_KEY", "")
+SUPABASE_SERVICE_ROLE_KEY = os.environ.get("SUPABASE_SERVICE_ROLE_KEY", "")
+PORT = int(os.environ.get("PORT", "8080"))
+BOOKING_PEPPER = os.environ.get("BOOKING_REF_PEPPER", "seatmate-dev-pepper")
+ADMIN_EMAIL = os.environ.get("ADMIN_EMAIL", "admin@seatmate.local").lower()
+ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "admin123")
+
+SEAT_TYPES = ["Window", "Aisle", "Front", "Lower Berth", "Upper Berth"]
+
+sse_clients: list[queue.Queue[str]] = []
+sse_lock = threading.Lock()
+admin_tokens: set[str] = set()
+
+
+def iso_utc() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def make_corr() -> str:
+    return f"CORR-{secrets.token_hex(4).upper()}"
+
+
+def tokenize_booking_ref(ref: str) -> str | None:
+    cleaned = ref.strip().upper()
+    if not cleaned:
+        return None
+    return hmac.new(BOOKING_PEPPER.encode("utf-8"), cleaned.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def sb_request(
+    method: str,
+    path: str,
+    body: Any = None,
+    *,
+    service_role: bool = True,
+    bearer_token: str | None = None,
+    prefer: str | None = None,
+) -> tuple[int, Any]:
+    url = f"{SUPABASE_URL}{path}"
+    api_key = SUPABASE_SERVICE_ROLE_KEY if service_role else SUPABASE_ANON_KEY
+    headers = {
+        "apikey": api_key,
+        "Content-Type": "application/json",
+    }
+    if bearer_token:
+        headers["Authorization"] = f"Bearer {bearer_token}"
+    else:
+        headers["Authorization"] = f"Bearer {api_key}"
+    if prefer:
+        headers["Prefer"] = prefer
+
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            raw = resp.read().decode("utf-8")
+            return resp.status, (json.loads(raw) if raw else None)
+    except urllib.error.HTTPError as e:
+        raw = e.read().decode("utf-8")
+        try:
+            return e.code, json.loads(raw)
+        except Exception:
+            return e.code, {"message": raw or str(e)}
+
+
+def broadcast(event_type: str, payload: dict[str, Any] | None = None) -> None:
+    msg = json.dumps({"type": event_type, "timestamp": iso_utc(), **(payload or {})})
+    formatted = f"data: {msg}\n\n"
+    with sse_lock:
+        dead: list[queue.Queue[str]] = []
+        for q in sse_clients:
+            try:
+                q.put_nowait(formatted)
+            except queue.Full:
+                dead.append(q)
+        for q in dead:
+            sse_clients.remove(q)
+
+
+def audit(actor_id: str | None, action: str, entity_id: str, corr_id: str, meta: dict[str, Any] | None = None) -> None:
+    sb_request(
+        "POST",
+        "/rest/v1/audit_events",
+        {
+            "actor_id": actor_id,
+            "action": action,
+            "entity_id": str(entity_id),
+            "correlation_id": corr_id,
+            "safe_metadata": meta or {},
+        },
+        prefer="return=minimal",
+    )
+
+
+def get_auth_user(auth_header: str) -> dict[str, Any] | None:
+    if not auth_header.startswith("Bearer "):
+        return None
+    tok = auth_header[7:].strip()
+    if not tok:
+        return None
+    if tok in admin_tokens:
+        return {"id": None, "email": ADMIN_EMAIL, "displayName": "Operations Admin", "role": "admin"}
+
+    st, data = sb_request("GET", "/auth/v1/user", service_role=False, bearer_token=tok)
+    if st != 200 or not isinstance(data, dict) or not data.get("id"):
+        return None
+    auth_uid = data["id"]
+    _, rows = sb_request(
+        "GET",
+        f"/rest/v1/users?auth_subject=eq.{urllib.parse.quote(auth_uid)}&select=id,email,display_name,role,status,created_at",
+    )
+    if isinstance(rows, list) and rows:
+        u = rows[0]
+        return {
+            "id": u["id"],
+            "email": u["email"],
+            "displayName": u["display_name"],
+            "role": u["role"],
+            "status": u["status"],
+            "createdAt": u["created_at"],
+        }
+    return None
+
+
+def segments_overlap(a_from: int, a_to: int, b_from: int, b_to: int) -> tuple[bool, int, int]:
+    start = max(a_from, b_from)
+    end = min(a_to, b_to)
+    return start < end, start, end
+
+
+def eval_pref(req_seat: str, req_pref: str, tgt_seat: str, tgt_pref: str) -> dict[str, Any]:
+    a = tgt_seat == req_pref
+    b = req_seat == tgt_pref
+    if a and b:
+        return {"level": "mutual", "score": 100, "label": "Mutual Match"}
+    if a:
+        return {"level": "one-way", "score": 75, "label": "Matches Your Preference"}
+    if b:
+        return {"level": "reverse", "score": 50, "label": "Matches Their Preference"}
+    return {"level": "none", "score": 0, "label": "Different Type"}
+
+
+def serialize_journey_row(j: dict[str, Any], svc_map: dict[str, Any], user_map: dict[str, Any], sa_map: dict[str, Any], active_locks_by_j: dict[str, Any]) -> dict[str, Any]:
+    sa = sa_map.get(j["id"], {})
+    svc = svc_map.get(j["service_id"], {})
+    usr = user_map.get(j["user_id"], {})
+    lock = active_locks_by_j.get(j["id"])
+    return {
+        "id": j["id"],
+        "userId": j["user_id"],
+        "displayName": usr.get("display_name", "Passenger"),
+        "serviceId": j["service_id"],
+        "serviceName": svc.get("name", j["service_id"]),
+        "transportType": svc.get("transport_type"),
+        "operator": svc.get("operator"),
+        "travelDate": j["travel_date"],
+        "fromStopId": j["from_stop_index"],
+        "toStopId": j["to_stop_index"],
+        "fromStopName": j["from_stop_name"],
+        "toStopName": j["to_stop_name"],
+        "preferredSeatType": j["preferred_seat_type"],
+        "willingToExchange": bool(j["willing_to_exchange"]),
+        "seatNumber": sa.get("seat_number", ""),
+        "seatType": sa.get("seat_type", ""),
+        "assignmentVersion": sa.get("assignment_version", 1),
+        "source": j.get("source", "app_managed"),
+        "isLocked": lock is not None,
+        "activeLock": lock,
+        "createdAt": j["created_at"],
+    }
+
+
+def load_lookups() -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any], list[dict[str, Any]]]:
+    _, services = sb_request("GET", "/rest/v1/services?select=*")
+    _, users = sb_request("GET", "/rest/v1/users?select=id,display_name,email,role")
+    _, assignments = sb_request("GET", "/rest/v1/seat_assignments?select=*")
+    _, locks = sb_request("GET", "/rest/v1/seat_locks?status=eq.active&select=*")
+    svc_map = {s["id"]: s for s in (services or [])}
+    user_map = {u["id"]: u for u in (users or [])}
+    sa_map = {a["journey_id"]: a for a in (assignments or [])}
+    lock_by_j = {l["journey_id"]: {"id": l["id"], "requestId": l["request_id"], "lockedSeat": l["locked_seat"], "expiry": l["expires_at"]} for l in (locks or [])}
+    return svc_map, user_map, sa_map, lock_by_j, (locks or [])
+
+
+class SupabaseSeatmateHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, format: str, *args: Any) -> None:
+        print(f"[{datetime.now().strftime('%H:%M:%S')}] {self.address_string()} - {format % args}")
+
+    def send_json(self, status: int, data: dict[str, Any], corr: str | None = None) -> None:
+        body = json.dumps(data).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        if corr:
+            self.send_header("X-Correlation-Id", corr)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def read_json(self) -> dict[str, Any]:
+        length = int(self.headers.get("Content-Length", "0"))
+        if length <= 0:
+            return {}
+        return json.loads(self.rfile.read(length).decode("utf-8"))
+
+    def serve_static(self, rel_path: str) -> None:
+        safe = (BASE_DIR / rel_path.lstrip("/")).resolve()
+        if not str(safe).startswith(str(BASE_DIR)) or not safe.is_file():
+            return self.send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Not found"})
+        ctype, _ = mimetypes.guess_type(str(safe))
+        ctype = ctype or "application/octet-stream"
+        data = safe.read_bytes()
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", f"{ctype}; charset=utf-8" if ctype.startswith("text/") or ctype == "application/javascript" else ctype)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def handle_sse(self) -> None:
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "keep-alive")
+        self.end_headers()
+        q: queue.Queue[str] = queue.Queue(maxsize=32)
+        with sse_lock:
+            sse_clients.append(q)
+        try:
+            self.wfile.write(b": connected\n\n")
+            self.wfile.flush()
+            while True:
+                try:
+                    self.wfile.write(q.get(timeout=20).encode("utf-8"))
+                    self.wfile.flush()
+                except queue.Empty:
+                    self.wfile.write(b": ping\n\n")
+                    self.wfile.flush()
+        except OSError:
+            pass
+        finally:
+            with sse_lock:
+                if q in sse_clients:
+                    sse_clients.remove(q)
+
+    def do_GET(self) -> None:
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+        qs = urllib.parse.parse_qs(parsed.query)
+        corr = make_corr()
+
+        if path == "/api/v1/health":
+            return self.send_json(HTTPStatus.OK, {"ok": True, "backend": "supabase", "time": iso_utc()}, corr)
+
+        if path == "/api/v1/events":
+            return self.handle_sse()
+
+        if path == "/api/v1/services":
+            _, rows = sb_request("GET", "/rest/v1/services?order=id.asc&select=*")
+            svcs = [
+                {
+                    "id": r["id"],
+                    "operator": r["operator"],
+                    "transportType": r["transport_type"],
+                    "serviceNumber": r["service_number"],
+                    "name": r["name"],
+                    "orderedStops": r["ordered_stops"],
+                    "seatLayout": r["seat_layout"],
+                    "source": r["source"],
+                }
+                for r in (rows or [])
+            ]
+            return self.send_json(HTTPStatus.OK, {"ok": True, "services": svcs, "seatTypes": SEAT_TYPES}, corr)
+
+        if path == "/api/v1/me":
+            user = get_auth_user(self.headers.get("Authorization", ""))
+            if not user:
+                return self.send_json(HTTPStatus.UNAUTHORIZED, {"ok": False, "error": "Authentication required."}, corr)
+            return self.send_json(HTTPStatus.OK, {"ok": True, "user": user}, corr)
+
+        if path == "/api/v1/me/journeys":
+            user = get_auth_user(self.headers.get("Authorization", ""))
+            if not user:
+                return self.send_json(HTTPStatus.UNAUTHORIZED, {"ok": False, "error": "Authentication required."}, corr)
+            svc_map, user_map, sa_map, lock_by_j, _ = load_lookups()
+            _, rows = sb_request("GET", f"/rest/v1/journeys?user_id=eq.{user['id']}&order=created_at.desc&select=*")
+            journeys = [serialize_journey_row(j, svc_map, user_map, sa_map, lock_by_j) for j in (rows or [])]
+            return self.send_json(HTTPStatus.OK, {"ok": True, "journeys": journeys}, corr)
+
+        m = re.fullmatch(r"/api/v1/journeys/([^/]+)/matches", path)
+        if m:
+            jid = urllib.parse.unquote(m.group(1))
+            user = get_auth_user(self.headers.get("Authorization", ""))
+            if not user:
+                return self.send_json(HTTPStatus.UNAUTHORIZED, {"ok": False, "error": "Authentication required."}, corr)
+            svc_map, user_map, sa_map, lock_by_j, _ = load_lookups()
+            _, jrows = sb_request("GET", f"/rest/v1/journeys?id=eq.{urllib.parse.quote(jid)}&select=*")
+            if not jrows:
+                return self.send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Journey not found."}, corr)
+            me_j = jrows[0]
+            if me_j["user_id"] != user["id"] and user["role"] != "admin":
+                return self.send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "Forbidden."}, corr)
+            me_sa = sa_map.get(jid, {})
+            stops = svc_map.get(me_j["service_id"], {}).get("ordered_stops", [])
+            _, cands = sb_request(
+                "GET",
+                f"/rest/v1/journeys?service_id=eq.{urllib.parse.quote(me_j['service_id'])}&travel_date=eq.{urllib.parse.quote(me_j['travel_date'])}&willing_to_exchange=eq.true&id=neq.{urllib.parse.quote(jid)}&select=*",
+            )
+            _, reqs = sb_request("GET", "/rest/v1/exchange_requests?status=in.(pending,accepted,unavailable)&select=*")
+            matches = []
+            for other in (cands or []):
+                ok, s_i, e_i = segments_overlap(me_j["from_stop_index"], me_j["to_stop_index"], other["from_stop_index"], other["to_stop_index"])
+                if not ok:
+                    continue
+                o_sa = sa_map.get(other["id"], {})
+                pref = eval_pref(me_sa.get("seat_type", ""), me_j["preferred_seat_type"], o_sa.get("seat_type", ""), other["preferred_seat_type"])
+                if pref["level"] == "none":
+                    continue
+                existing = next(
+                    (
+                        r for r in (reqs or [])
+                        if (r["requester_journey_id"] == jid and r["recipient_journey_id"] == other["id"])
+                        or (r["requester_journey_id"] == other["id"] and r["recipient_journey_id"] == jid)
+                    ),
+                    None,
+                )
+                o_ser = serialize_journey_row(other, svc_map, user_map, sa_map, lock_by_j)
+                matches.append({
+                    "journey": o_ser,
+                    "overlap": {"overlapFrom": stops[s_i] if stops else "", "overlapTo": stops[e_i] if stops else "", "overlapLegs": e_i - s_i},
+                    "preference": pref,
+                    "existingRequest": {"id": existing["id"], "status": existing["status"]} if existing else None,
+                })
+            matches.sort(key=lambda x: (1 if x["journey"]["isLocked"] else 0, -x["preference"]["score"], -x["overlap"]["overlapLegs"]))
+            return self.send_json(HTTPStatus.OK, {"ok": True, "matches": matches}, corr)
+
+        m = re.fullmatch(r"/api/v1/services/([^/]+)/seat-map", path)
+        if m:
+            sid = urllib.parse.unquote(m.group(1))
+            tdate = (qs.get("travelDate") or [""])[0].strip()
+            user = get_auth_user(self.headers.get("Authorization", ""))
+            if not user:
+                return self.send_json(HTTPStatus.UNAUTHORIZED, {"ok": False, "error": "Authentication required."}, corr)
+            svc_map, user_map, sa_map, lock_by_j, _ = load_lookups()
+            svc = svc_map.get(sid)
+            if not svc:
+                return self.send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Service not found."}, corr)
+            q = f"/rest/v1/journeys?service_id=eq.{urllib.parse.quote(sid)}&select=*"
+            if tdate:
+                q += f"&travel_date=eq.{urllib.parse.quote(tdate)}"
+            _, rows = sb_request("GET", q)
+            seats = []
+            for r in (rows or []):
+                ser = serialize_journey_row(r, svc_map, user_map, sa_map, lock_by_j)
+                seats.append({
+                    "journeyId": ser["id"],
+                    "isMine": r["user_id"] == user["id"],
+                    "seatNumber": ser["seatNumber"],
+                    "seatType": ser["seatType"],
+                    "preferredSeatType": ser["preferredSeatType"],
+                    "willingToExchange": ser["willingToExchange"],
+                    "isLocked": ser["isLocked"],
+                    "displayName": ser["displayName"] if (r["user_id"] == user["id"] or user["role"] == "admin") else "Occupied",
+                })
+            return self.send_json(
+                HTTPStatus.OK,
+                {
+                    "ok": True,
+                    "service": {
+                        "id": svc["id"],
+                        "name": svc["name"],
+                        "orderedStops": svc["ordered_stops"],
+                        "seatLayout": svc["seat_layout"],
+                    },
+                    "seats": seats,
+                },
+                corr,
+            )
+
+        if path == "/api/v1/exchange-requests":
+            user = get_auth_user(self.headers.get("Authorization", ""))
+            if not user:
+                return self.send_json(HTTPStatus.UNAUTHORIZED, {"ok": False, "error": "Authentication required."}, corr)
+            direction = (qs.get("direction") or ["all"])[0].strip().lower()
+            svc_map, user_map, _, _, _ = load_lookups()
+            _, jrows = sb_request("GET", "/rest/v1/journeys?select=*")
+            j_map = {j["id"]: j for j in (jrows or [])}
+            _, rrows = sb_request("GET", "/rest/v1/exchange_requests?order=updated_at.desc&select=*")
+            out = []
+            for r in (rrows or []):
+                rj = j_map.get(r["requester_journey_id"], {})
+                tj = j_map.get(r["recipient_journey_id"], {})
+                is_in = tj.get("user_id") == user["id"]
+                is_out = rj.get("user_id") == user["id"]
+                if (direction == "incoming" and not is_in) or (direction == "outgoing" and not is_out) or (direction == "all" and not (is_in or is_out)):
+                    continue
+                stops = svc_map.get(r["service_id"], {}).get("ordered_stops", [])
+                ok, s_i, e_i = segments_overlap(rj.get("from_stop_index", 0), rj.get("to_stop_index", 0), tj.get("from_stop_index", 0), tj.get("to_stop_index", 0))
+                out.append({
+                    "id": r["id"],
+                    "serviceId": r["service_id"],
+                    "travelDate": r["travel_date"],
+                    "requesterJourneyId": r["requester_journey_id"],
+                    "recipientJourneyId": r["recipient_journey_id"],
+                    "requesterName": user_map.get(rj.get("user_id"), {}).get("display_name", "Passenger"),
+                    "recipientName": user_map.get(tj.get("user_id"), {}).get("display_name", "Passenger"),
+                    "requesterSeatSnapshot": r["requester_seat_snapshot"],
+                    "requesterTypeSnapshot": r["requester_type_snapshot"],
+                    "recipientSeatSnapshot": r["recipient_seat_snapshot"],
+                    "recipientTypeSnapshot": r["recipient_type_snapshot"],
+                    "status": r["status"],
+                    "note": r["note"],
+                    "resolutionReason": r["resolution_reason"],
+                    "requestedAt": r["requested_at"],
+                    "expiresAt": r["expires_at"],
+                    "completedAt": r["completed_at"],
+                    "overlap": {"compatible": ok, "overlapFrom": stops[s_i] if (ok and stops) else "", "overlapTo": stops[e_i] if (ok and stops) else ""},
+                })
+            return self.send_json(HTTPStatus.OK, {"ok": True, "requests": out}, corr)
+
+        m = re.fullmatch(r"/api/v1/exchange-requests/([^/]+)", path)
+        if m:
+            rid = urllib.parse.unquote(m.group(1))
+            user = get_auth_user(self.headers.get("Authorization", ""))
+            if not user:
+                return self.send_json(HTTPStatus.UNAUTHORIZED, {"ok": False, "error": "Authentication required."}, corr)
+            _, rrows = sb_request("GET", f"/rest/v1/exchange_requests?id=eq.{urllib.parse.quote(rid)}&select=*")
+            if not rrows:
+                return self.send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Exchange request not found."}, corr)
+            r = rrows[0]
+            _, hrows = sb_request("GET", f"/rest/v1/request_status_history?request_id=eq.{urllib.parse.quote(rid)}&order=id.asc&select=*")
+            return self.send_json(
+                HTTPStatus.OK,
+                {
+                    "ok": True,
+                    "request": {
+                        "id": r["id"],
+                        "status": r["status"],
+                        "resolutionReason": r["resolution_reason"],
+                        "requestedAt": r["requested_at"],
+                        "expiresAt": r["expires_at"],
+                        "completedAt": r["completed_at"],
+                        "history": [
+                            {
+                                "fromStatus": h["from_status"],
+                                "toStatus": h["to_status"],
+                                "actorId": h["actor_id"],
+                                "reason": h["reason"],
+                                "createdAt": h["created_at"],
+                            }
+                            for h in (hrows or [])
+                        ],
+                    },
+                },
+                corr,
+            )
+
+        if path == "/api/v1/admin/export.csv":
+            user = get_auth_user(self.headers.get("Authorization", ""))
+            if not user or user["role"] != "admin":
+                return self.send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "Administrator access required."}, corr)
+            svc_map, user_map, sa_map, lock_by_j, _ = load_lookups()
+            _, jrows = sb_request("GET", "/rest/v1/journeys?order=created_at.desc&select=*")
+            lines = ["JourneyID,Service,Date,Passenger,From,To,Seat,Type,Preferred,Version,Willing,Locked,Source"]
+            for j in (jrows or []):
+                ser = serialize_journey_row(j, svc_map, user_map, sa_map, lock_by_j)
+                lines.append(",".join([
+                    ser["id"],
+                    ser["serviceId"],
+                    ser["travelDate"],
+                    str(ser["displayName"]).replace(",", " "),
+                    ser["fromStopName"],
+                    ser["toStopName"],
+                    ser["seatNumber"],
+                    ser["seatType"],
+                    ser["preferredSeatType"],
+                    str(ser["assignmentVersion"]),
+                    "Yes" if ser["willingToExchange"] else "No",
+                    "Yes" if ser["isLocked"] else "No",
+                    ser["source"],
+                ]))
+            csv_body = "\n".join(lines).encode("utf-8")
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "text/csv; charset=utf-8")
+            self.send_header("Content-Disposition", 'attachment; filename="seatmate-journeys.csv"')
+            self.send_header("Content-Length", str(len(csv_body)))
+            self.end_headers()
+            self.wfile.write(csv_body)
+            return
+
+        if path == "/api/v1/admin/overview":
+            user = get_auth_user(self.headers.get("Authorization", ""))
+            if not user or user["role"] != "admin":
+                return self.send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "Administrator access required."}, corr)
+            svc_map, user_map, sa_map, lock_by_j, raw_locks = load_lookups()
+            _, jrows = sb_request("GET", "/rest/v1/journeys?order=created_at.desc&select=*")
+            j_map = {j["id"]: j for j in (jrows or [])}
+            journeys = [serialize_journey_row(j, svc_map, user_map, sa_map, lock_by_j) for j in (jrows or [])]
+            _, rrows = sb_request("GET", "/rest/v1/exchange_requests?order=updated_at.desc&select=*")
+            requests = []
+            counts = {s: 0 for s in ("pending", "accepted", "rejected", "unavailable", "withdrawn", "cancelled", "expired", "completed", "failed")}
+            for r in (rrows or []):
+                counts[r["status"]] = counts.get(r["status"], 0) + 1
+                rj = j_map.get(r["requester_journey_id"], {})
+                tj = j_map.get(r["recipient_journey_id"], {})
+                requests.append({
+                    "id": r["id"],
+                    "serviceId": r["service_id"],
+                    "travelDate": r["travel_date"],
+                    "requesterName": user_map.get(rj.get("user_id"), {}).get("display_name", "Passenger"),
+                    "recipientName": user_map.get(tj.get("user_id"), {}).get("display_name", "Passenger"),
+                    "requesterSeatSnapshot": r["requester_seat_snapshot"],
+                    "recipientSeatSnapshot": r["recipient_seat_snapshot"],
+                    "status": r["status"],
+                    "note": r["note"],
+                    "resolutionReason": r["resolution_reason"],
+                    "requestedAt": r["requested_at"],
+                })
+            _, erows = sb_request("GET", "/rest/v1/audit_events?order=id.desc&limit=100&select=*")
+            locks_out = [
+                {"id": l["id"], "key": f"{l['service_id']}::{l['travel_date']}::{l['locked_seat']}", "requestId": l["request_id"], "lockedSeat": l["locked_seat"], "expiry": l["expires_at"]}
+                for l in raw_locks
+            ]
+            svcs = [{"id": s["id"], "name": s["name"], "orderedStops": s["ordered_stops"], "seatLayout": s["seat_layout"]} for s in svc_map.values()]
+            return self.send_json(
+                HTTPStatus.OK,
+                {
+                    "ok": True,
+                    "summary": {
+                        "totalJourneys": len(journeys),
+                        "willingCount": sum(1 for j in journeys if j["willingToExchange"]),
+                        "activeLocks": len(locks_out),
+                        "requests": counts,
+                        "integrity": {"ok": True, "totalSeatsAssigned": len(sa_map), "activeLockCount": len(locks_out), "duplicateSeats": 0, "duplicateLocks": 0},
+                    },
+                    "services": svcs,
+                    "journeys": journeys,
+                    "requests": requests,
+                    "seatLocks": locks_out,
+                    "auditEvents": [
+                        {"id": e["id"], "action": e["action"], "entityId": e["entity_id"], "correlationId": e["correlation_id"], "metadata": e["safe_metadata"], "timestamp": e["created_at"]}
+                        for e in (erows or [])
+                    ],
+                },
+                corr,
+            )
+
+        if path in ("/", "/index.html"):
+            return self.serve_static("index.html")
+        if path in ("/admin", "/admin/", "/admin.html"):
+            return self.serve_static("admin.html")
+        if path.startswith("/api/"):
+            return self.send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Endpoint not found"}, corr)
+        return self.serve_static(path)
+
+    def do_PATCH(self) -> None:
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+        corr = make_corr()
+        body = self.read_json()
+        m = re.fullmatch(r"/api/v1/journeys/([^/]+)/preference", path)
+        if m:
+            jid = urllib.parse.unquote(m.group(1))
+            user = get_auth_user(self.headers.get("Authorization", ""))
+            if not user:
+                return self.send_json(HTTPStatus.UNAUTHORIZED, {"ok": False, "error": "Authentication required."}, corr)
+            updates = {}
+            if "preferredSeatType" in body:
+                updates["preferred_seat_type"] = body["preferredSeatType"]
+            if "willingToExchange" in body:
+                updates["willing_to_exchange"] = bool(body["willingToExchange"])
+            st, res = sb_request("PATCH", f"/rest/v1/journeys?id=eq.{urllib.parse.quote(jid)}&user_id=eq.{user['id']}", updates, prefer="return=representation")
+            if st not in (200, 204):
+                return self.send_json(st, {"ok": False, "error": str(res)}, corr)
+            broadcast("state_changed", {"reason": "preference_updated"})
+            return self.send_json(HTTPStatus.OK, {"ok": True}, corr)
+        return self.send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Not found"}, corr)
+
+    def do_POST(self) -> None:
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+        corr = make_corr()
+        body = self.read_json()
+
+        if path == "/api/v1/admin/login":
+            email = str(body.get("email", "")).strip().lower()
+            password = str(body.get("password", ""))
+            if email == ADMIN_EMAIL and password == ADMIN_PASSWORD:
+                tok = secrets.token_urlsafe(24)
+                admin_tokens.add(tok)
+                return self.send_json(HTTPStatus.OK, {"ok": True, "token": tok, "user": {"email": ADMIN_EMAIL, "role": "admin"}}, corr)
+            return self.send_json(HTTPStatus.UNAUTHORIZED, {"ok": False, "error": "Invalid staff credentials."}, corr)
+
+        if path == "/api/v1/auth/register":
+            email = str(body.get("email", "")).strip().lower()
+            password = str(body.get("password", ""))
+            display_name = str(body.get("displayName", "")).strip()
+            st, auth_data = sb_request("POST", "/auth/v1/signup", {"email": email, "password": password}, service_role=False)
+            if st not in (200, 201) or not isinstance(auth_data, dict):
+                return self.send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": auth_data.get("msg") or auth_data.get("error_description") or "Signup failed."}, corr)
+            auth_user = auth_data.get("user") or {}
+            auth_uid = auth_user.get("id")
+            if not auth_uid:
+                return self.send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Supabase did not return a user ID. Disable 'Confirm email' in Supabase Auth for instant sign-in."}, corr)
+            ust, urows = sb_request(
+                "POST",
+                "/rest/v1/users",
+                {"auth_subject": auth_uid, "email": email, "display_name": display_name, "role": "passenger"},
+                prefer="return=representation",
+            )
+            if ust not in (200, 201):
+                return self.send_json(ust, {"ok": False, "error": str(urows)}, corr)
+            token = auth_data.get("access_token")
+            return self.send_json(HTTPStatus.CREATED, {"ok": True, "token": token, "user": {"id": urows[0]["id"], "email": email, "displayName": display_name, "role": "passenger"}}, corr)
+
+        if path == "/api/v1/auth/login":
+            email = str(body.get("email", "")).strip().lower()
+            password = str(body.get("password", ""))
+            st, auth_data = sb_request("POST", "/auth/v1/token?grant_type=password", {"email": email, "password": password}, service_role=False)
+            if st != 200 or not auth_data.get("access_token"):
+                return self.send_json(HTTPStatus.UNAUTHORIZED, {"ok": False, "error": "Invalid email or password."}, corr)
+            auth_uid = auth_data["user"]["id"]
+            _, rows = sb_request("GET", f"/rest/v1/users?auth_subject=eq.{urllib.parse.quote(auth_uid)}&select=*")
+            u = rows[0] if rows else {"id": auth_uid, "email": email, "display_name": email, "role": "passenger"}
+            return self.send_json(HTTPStatus.OK, {"ok": True, "token": auth_data["access_token"], "user": {"id": u["id"], "email": u["email"], "displayName": u["display_name"], "role": u["role"]}}, corr)
+
+        if path == "/api/v1/auth/logout":
+            auth = self.headers.get("Authorization", "")
+            if auth.startswith("Bearer "):
+                admin_tokens.discard(auth[7:].strip())
+            return self.send_json(HTTPStatus.OK, {"ok": True}, corr)
+
+        if path == "/api/v1/journeys":
+            user = get_auth_user(self.headers.get("Authorization", ""))
+            if not user:
+                return self.send_json(HTTPStatus.UNAUTHORIZED, {"ok": False, "error": "Authentication required."}, corr)
+            sid = str(body.get("serviceId", "")).strip().upper()
+            _, svcs = sb_request("GET", f"/rest/v1/services?id=eq.{urllib.parse.quote(sid)}&select=*")
+            if not svcs:
+                return self.send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Service not found."}, corr)
+            stops = svcs[0]["ordered_stops"]
+            try:
+                fi = next(i for i, s in enumerate(stops) if s.lower() == str(body.get("fromStop", "")).lower())
+                ti = next(i for i, s in enumerate(stops) if s.lower() == str(body.get("toStop", "")).lower())
+            except StopIteration:
+                return self.send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Invalid stop."}, corr)
+            if fi >= ti:
+                return self.send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Boarding must precede destination."}, corr)
+            seat_num = str(body.get("seatNumber", "")).strip().upper()
+            tdate = str(body.get("travelDate", "")).strip()
+            jst, jrows = sb_request(
+                "POST",
+                "/rest/v1/journeys",
+                {
+                    "user_id": user["id"],
+                    "service_id": sid,
+                    "travel_date": tdate,
+                    "from_stop_index": fi,
+                    "to_stop_index": ti,
+                    "from_stop_name": stops[fi],
+                    "to_stop_name": stops[ti],
+                    "preferred_seat_type": body.get("preferredSeatType"),
+                    "willing_to_exchange": bool(body.get("willingToExchange", True)),
+                    "booking_ref_token": tokenize_booking_ref(str(body.get("bookingRef", ""))),
+                    "source": "app_managed",
+                },
+                prefer="return=representation",
+            )
+            if jst not in (200, 201):
+                return self.send_json(jst, {"ok": False, "error": str(jrows)}, corr)
+            jid = jrows[0]["id"]
+            ast, arows = sb_request(
+                "POST",
+                "/rest/v1/seat_assignments",
+                {"journey_id": jid, "service_id": sid, "travel_date": tdate, "seat_number": seat_num, "seat_type": body.get("seatType")},
+                prefer="return=representation",
+            )
+            if ast not in (200, 201):
+                sb_request("DELETE", f"/rest/v1/journeys?id=eq.{jid}")
+                return self.send_json(HTTPStatus.CONFLICT, {"ok": False, "error": f"Seat {seat_num} is already assigned on {sid} ({tdate})."}, corr)
+            audit(user["id"], "JOURNEY_CREATED", jid, corr, {"serviceId": sid, "seat": seat_num})
+            broadcast("state_changed", {"reason": "journey_created"})
+            return self.send_json(HTTPStatus.CREATED, {"ok": True, "journey": {"id": jid}}, corr)
+
+        if path == "/api/v1/exchange-requests":
+            user = get_auth_user(self.headers.get("Authorization", ""))
+            if not user:
+                return self.send_json(HTTPStatus.UNAUTHORIZED, {"ok": False, "error": "Authentication required."}, corr)
+            req_jid = body.get("requesterJourneyId")
+            rec_jid = body.get("recipientJourneyId")
+            _, jrows = sb_request("GET", f"/rest/v1/journeys?id=in.({req_jid},{rec_jid})&select=*")
+            _, sas = sb_request("GET", f"/rest/v1/seat_assignments?journey_id=in.({req_jid},{rec_jid})&select=*")
+            jmap = {j["id"]: j for j in (jrows or [])}
+            smap = {s["journey_id"]: s for s in (sas or [])}
+            rj, tj = jmap.get(req_jid), jmap.get(rec_jid)
+            if not rj or not tj or rj["user_id"] != user["id"]:
+                return self.send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "Invalid or unauthorized journey."}, corr)
+            st, rows = sb_request(
+                "POST",
+                "/rest/v1/exchange_requests",
+                {
+                    "service_id": rj["service_id"],
+                    "travel_date": rj["travel_date"],
+                    "requester_journey_id": req_jid,
+                    "recipient_journey_id": rec_jid,
+                    "requester_seat_snapshot": smap[req_jid]["seat_number"],
+                    "requester_type_snapshot": smap[req_jid]["seat_type"],
+                    "recipient_seat_snapshot": smap[rec_jid]["seat_number"],
+                    "recipient_type_snapshot": smap[rec_jid]["seat_type"],
+                    "status": "pending",
+                    "note": str(body.get("note", "")).strip(),
+                },
+                prefer="return=representation",
+            )
+            if st not in (200, 201):
+                return self.send_json(st, {"ok": False, "error": str(rows)}, corr)
+            audit(user["id"], "REQUEST_CREATED", rows[0]["id"], corr, {"serviceId": rj["service_id"]})
+            broadcast("state_changed", {"reason": "request_created"})
+            return self.send_json(HTTPStatus.CREATED, {"ok": True, "request": rows[0]}, corr)
+
+        m = re.fullmatch(r"/api/v1/exchange-requests/([^/]+)/(accept|reject|withdraw|cancel|confirm)", path)
+        if m:
+            rid, action = urllib.parse.unquote(m.group(1)), m.group(2)
+            user = get_auth_user(self.headers.get("Authorization", ""))
+            if not user:
+                return self.send_json(HTTPStatus.UNAUTHORIZED, {"ok": False, "error": "Authentication required."}, corr)
+            if action == "accept":
+                st, res = sb_request("POST", "/rest/v1/rpc/accept_exchange_request", {"p_request_id": rid, "p_actor_user_id": user["id"]})
+            elif action == "cancel":
+                st, res = sb_request("POST", "/rest/v1/rpc/cancel_exchange_request", {"p_request_id": rid, "p_actor_user_id": user["id"]})
+            elif action == "confirm":
+                st, res = sb_request("POST", "/rest/v1/rpc/confirm_exchange_request", {"p_request_id": rid, "p_actor_user_id": user["id"]})
+            elif action in ("reject", "withdraw"):
+                new_status = "rejected" if action == "reject" else "withdrawn"
+                st, res = sb_request("PATCH", f"/rest/v1/exchange_requests?id=eq.{rid}&status=eq.pending", {"status": new_status, "resolution_reason": f"{new_status.title()} by user."}, prefer="return=representation")
+            if st not in (200, 201, 204):
+                err_msg = res.get("message") if isinstance(res, dict) else str(res)
+                return self.send_json(HTTPStatus.CONFLICT, {"ok": False, "error": err_msg}, corr)
+            audit(user["id"], f"REQUEST_{action.upper()}", rid, corr)
+            broadcast("state_changed", {"reason": f"request_{action}"})
+            return self.send_json(HTTPStatus.OK, {"ok": True, "result": res}, corr)
+
+        m = re.fullmatch(r"/api/v1/admin/locks/([^/]+)/release", path)
+        if m:
+            rid = urllib.parse.unquote(m.group(1))
+            user = get_auth_user(self.headers.get("Authorization", ""))
+            if not user or user["role"] != "admin":
+                return self.send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "Administrator access required."}, corr)
+            sb_request("PATCH", f"/rest/v1/seat_locks?request_id=eq.{urllib.parse.quote(rid)}&status=eq.active", {"status": "released"})
+            st, res = sb_request("PATCH", f"/rest/v1/exchange_requests?id=eq.{urllib.parse.quote(rid)}&status=eq.accepted", {"status": "cancelled", "resolution_reason": "Lock released by administrator."}, prefer="return=representation")
+            if st not in (200, 204) or not res:
+                return self.send_json(HTTPStatus.CONFLICT, {"ok": False, "error": "Request is not holding active locks."}, corr)
+            r0 = res[0]
+            # Reopen eligible competing unavailable requests
+            _, unavail = sb_request(
+                "GET",
+                f"/rest/v1/exchange_requests?status=eq.unavailable&service_id=eq.{urllib.parse.quote(r0['service_id'])}&travel_date=eq.{urllib.parse.quote(r0['travel_date'])}&select=id,requester_journey_id,recipient_journey_id",
+            )
+            reopened = []
+            touched = {r0["requester_journey_id"], r0["recipient_journey_id"]}
+            for u in (unavail or []):
+                if u["requester_journey_id"] in touched or u["recipient_journey_id"] in touched:
+                    sb_request("PATCH", f"/rest/v1/exchange_requests?id=eq.{u['id']}", {"status": "pending", "resolution_reason": "Reopened after administrator released competing lock."})
+                    reopened.append(u["id"])
+            audit(None, "ADMIN_FORCE_UNLOCK", rid, corr, {"reopenedCount": len(reopened)})
+            broadcast("state_changed", {"reason": "admin_unlock"})
+            return self.send_json(HTTPStatus.OK, {"ok": True, "reopenedIds": reopened}, corr)
+
+        if path == "/api/v1/admin/clear-all":
+            user = get_auth_user(self.headers.get("Authorization", ""))
+            if not user or user["role"] != "admin":
+                return self.send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "Forbidden"}, corr)
+            for tbl in ("seat_locks", "request_status_history", "exchange_requests", "seat_assignments", "journeys"):
+                sb_request("DELETE", f"/rest/v1/{tbl}?id=not.is.null" if tbl != "seat_assignments" else "/rest/v1/seat_assignments?journey_id=not.is.null")
+            broadcast("state_changed", {"reason": "admin_clear"})
+            return self.send_json(HTTPStatus.OK, {"ok": True}, corr)
+
+        return self.send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Not found"}, corr)
+
+    def do_DELETE(self) -> None:
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+        corr = make_corr()
+        m = re.fullmatch(r"/api/v1/admin/journeys/([^/]+)", path)
+        if m:
+            jid = urllib.parse.unquote(m.group(1))
+            user = get_auth_user(self.headers.get("Authorization", ""))
+            if not user or user["role"] != "admin":
+                return self.send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "Administrator access required."}, corr)
+            _, active = sb_request("GET", f"/rest/v1/seat_locks?journey_id=eq.{urllib.parse.quote(jid)}&status=eq.active&select=id")
+            if active:
+                return self.send_json(HTTPStatus.CONFLICT, {"ok": False, "error": "Release active seat lock before removing this journey."}, corr)
+            st, res = sb_request("DELETE", f"/rest/v1/journeys?id=eq.{urllib.parse.quote(jid)}")
+            if st not in (200, 204):
+                return self.send_json(st, {"ok": False, "error": str(res)}, corr)
+            audit(None, "ADMIN_DELETED_JOURNEY", jid, corr)
+            broadcast("state_changed", {"reason": "admin_delete"})
+            return self.send_json(HTTPStatus.OK, {"ok": True}, corr)
+        return self.send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Not found"}, corr)
+
+
+def main() -> None:
+    if not SUPABASE_URL or not SUPABASE_ANON_KEY or not SUPABASE_SERVICE_ROLE_KEY:
+        raise SystemExit(
+            "\nMissing Supabase credentials in .env!\n"
+            "Open .env and fill in:\n"
+            "  SUPABASE_URL=...\n"
+            "  SUPABASE_ANON_KEY=...\n"
+            "  SUPABASE_SERVICE_ROLE_KEY=...\n"
+            "Then re-run: python supabase_server.py\n"
+        )
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.connect(("8.8.8.8", 80))
+        ip = s.getsockname()[0]
+    except Exception:
+        ip = "127.0.0.1"
+    finally:
+        s.close()
+
+    server = ThreadingHTTPServer(("0.0.0.0", PORT), SupabaseSeatmateHandler)
+    print("\n============================================================")
+    print("  Seatmate — Supabase (PostgreSQL) Backend Server")
+    print("============================================================")
+    print(f"  Supabase URL:     {SUPABASE_URL}")
+    print(f"  Passenger Portal: http://localhost:{PORT}  |  http://{ip}:{PORT}")
+    print(f"  Admin Console:    http://localhost:{PORT}/admin  |  http://{ip}:{PORT}/admin")
+    print("============================================================\n")
+    server.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

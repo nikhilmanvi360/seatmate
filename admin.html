@@ -1,0 +1,193 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SeatSwap Operations Console</title>
+  <link rel="stylesheet" href="admin.css" />
+</head>
+<body>
+  <!-- Staff Login -->
+  <div id="admin-login-view" class="login-wrap">
+    <div class="login-card">
+      <div class="login-brand">
+        <div class="mark">⇄</div>
+        <div>
+          <h1>SeatSwap Ops</h1>
+          <p>Seat Exchange Operations Console</p>
+        </div>
+      </div>
+      <form id="admin-login-form" class="form-stack">
+        <div class="field">
+          <label for="admin-email">Staff Email</label>
+          <input id="admin-email" type="email" required placeholder="admin@seatmate.local" autocomplete="username" />
+        </div>
+        <div class="field">
+          <label for="admin-password">Password</label>
+          <input id="admin-password" type="password" required placeholder="Enter staff password" autocomplete="current-password" />
+        </div>
+        <div id="admin-login-error" class="err-box" role="alert" hidden></div>
+        <button type="submit" class="btn btn-primary btn-block">Sign In to Console</button>
+      </form>
+      <a href="/" class="back-link">← Back to Passenger Portal</a>
+    </div>
+  </div>
+
+  <!-- Admin Dashboard Shell -->
+  <div id="admin-app-view" class="layout" hidden>
+    <aside class="sidebar">
+      <div class="side-brand">
+        <div class="mark">⇄</div>
+        <div>
+          <strong>SeatSwap Ops</strong>
+          <span>Operations Console</span>
+        </div>
+      </div>
+
+      <nav class="side-nav" aria-label="Admin sections">
+        <button type="button" class="nav-item is-active" data-section="overview">Overview &amp; Locks</button>
+        <button type="button" class="nav-item" data-section="bookings">Bookings <span class="nav-pill" id="pill-bookings">0</span></button>
+        <button type="button" class="nav-item" data-section="requests">Requests &amp; Conflicts <span class="nav-pill" id="pill-requests">0</span></button>
+        <button type="button" class="nav-item" data-section="maps">Coach Seat Maps</button>
+        <button type="button" class="nav-item" data-section="audit">Audit Log</button>
+      </nav>
+
+      <div class="side-footer">
+        <a href="/" class="side-link">Passenger Portal ↗</a>
+        <button type="button" class="btn btn-dark btn-sm" id="admin-logout-btn">Sign Out</button>
+      </div>
+    </aside>
+
+    <main class="main">
+      <header class="main-head">
+        <div>
+          <h1 id="section-title">Overview &amp; Active Locks</h1>
+          <p class="sub" id="section-sub">Real-time monitoring across all routes and connected devices.</p>
+        </div>
+        <div class="head-actions">
+          <span class="integrity-badge" id="integrity-badge">0 Duplicate Seats</span>
+          <span class="live-badge" id="admin-live-badge"><i class="dot"></i> Live</span>
+          <button type="button" class="btn btn-outline btn-sm" id="export-csv-btn">Export CSV</button>
+          <button type="button" class="btn btn-danger-outline btn-sm" id="clear-all-btn">Clear Records</button>
+        </div>
+      </header>
+
+      <!-- KPI Strip -->
+      <section class="kpi-strip">
+        <div class="kpi">
+          <span class="kpi-label">Active Bookings</span>
+          <strong id="kpi-bookings">0</strong>
+        </div>
+        <div class="kpi">
+          <span class="kpi-label">Open to Exchange</span>
+          <strong id="kpi-willing">0</strong>
+        </div>
+        <div class="kpi kpi-warn">
+          <span class="kpi-label">Active Seat Locks</span>
+          <strong id="kpi-locks">0</strong>
+        </div>
+        <div class="kpi kpi-info">
+          <span class="kpi-label">Pending Requests</span>
+          <strong id="kpi-pending">0</strong>
+        </div>
+        <div class="kpi kpi-danger">
+          <span class="kpi-label">Unavailable (Locked)</span>
+          <strong id="kpi-conflicts">0</strong>
+        </div>
+        <div class="kpi kpi-ok">
+          <span class="kpi-label">Completed Swaps</span>
+          <strong id="kpi-completed">0</strong>
+        </div>
+      </section>
+
+      <!-- Section: Overview & Active Locks -->
+      <section id="sec-overview" class="section-panel">
+        <div class="panel-grid">
+          <article class="panel">
+            <div class="panel-head">
+              <h2>Active Atomic Seat Locks</h2>
+              <span class="sub">Composite key: <code>JOURNEY::DATE::SEAT</code></span>
+            </div>
+            <div id="admin-locks-wrap"></div>
+          </article>
+
+          <article class="panel">
+            <div class="panel-head">
+              <h2>Recent Operations Events</h2>
+              <span class="sub">Latest 10 state changes</span>
+            </div>
+            <ul id="overview-events" class="event-list"></ul>
+          </article>
+        </div>
+      </section>
+
+      <!-- Section: Bookings -->
+      <section id="sec-bookings" class="section-panel" hidden>
+        <article class="panel">
+          <div class="panel-head">
+            <h2>All Confirmed Bookings</h2>
+            <input type="search" id="booking-search" class="search-input" placeholder="Search by PNR, name, route, or seat..." />
+          </div>
+          <div class="table-wrap" id="admin-bookings-wrap"></div>
+        </article>
+      </section>
+
+      <!-- Section: Requests -->
+      <section id="sec-requests" class="section-panel" hidden>
+        <article class="panel">
+          <div class="panel-head">
+            <h2>Exchange Requests &amp; Conflict History</h2>
+            <select id="request-filter" class="search-input">
+              <option value="all">All Statuses</option>
+              <option value="pending">Pending</option>
+              <option value="accepted">Accepted (Locked)</option>
+              <option value="autoRejected">Unavailable (Locked)</option>
+              <option value="rejected">Rejected</option>
+              <option value="withdrawn">Withdrawn</option>
+              <option value="expired">Expired</option>
+              <option value="completed">Completed</option>
+              <option value="cancelled">Cancelled</option>
+            </select>
+          </div>
+          <div class="table-wrap" id="admin-requests-wrap"></div>
+        </article>
+      </section>
+
+      <!-- Section: Coach Seat Maps -->
+      <section id="sec-maps" class="section-panel" hidden>
+        <article class="panel">
+          <div class="panel-head">
+            <h2>Live Route Seat Map</h2>
+            <div style="display: flex; gap: 0.5rem; flex-wrap: wrap;">
+              <select id="map-route-select" class="search-input"></select>
+              <input type="date" id="map-date-input" class="search-input" style="min-width: 155px;" />
+            </div>
+          </div>
+          <div class="legend">
+            <span><i class="sw sw-open"></i> Open to Exchange</span>
+            <span><i class="sw sw-locked"></i> Locked</span>
+            <span><i class="sw sw-closed"></i> Not Willing</span>
+            <span><i class="sw sw-empty"></i> Unlisted</span>
+          </div>
+          <div id="admin-coach-grid" class="coach-grid"></div>
+        </article>
+      </section>
+
+      <!-- Section: Audit Log -->
+      <section id="sec-audit" class="section-panel" hidden>
+        <article class="panel">
+          <div class="panel-head">
+            <h2>Full Integrity &amp; Audit Trail</h2>
+            <span class="sub">All locks, rejections, cancellations, admin overrides, and atomic swaps</span>
+          </div>
+          <ul id="admin-audit-list" class="event-list event-list-tall"></ul>
+        </article>
+      </section>
+    </main>
+  </div>
+
+  <div id="toast-region" class="toast-region" role="status" aria-live="polite"></div>
+
+  <script type="module" src="admin.js"></script>
+</body>
+</html>
